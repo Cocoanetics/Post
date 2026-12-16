@@ -2,7 +2,6 @@ import ArgumentParser
 import Foundation
 import PostServer
 
-@main
 struct PostCLI: AsyncParsableCommand {
     private static var apiKeyCommandVisible: Bool {
         guard let value = ProcessInfo.processInfo.environment["POST_API_KEY"] else {
@@ -41,7 +40,8 @@ struct PostCLI: AsyncParsableCommand {
         Draft.self,
         Send.self,
         PDF.self,
-        Idle.self
+        Idle.self,
+        Daemon.self
     ]
 
     private static let configurationSubcommands: [ParsableCommand.Type] = [

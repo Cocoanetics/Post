@@ -172,7 +172,7 @@ In `~/.post.json`:
 Restart the daemon after config changes:
 
 ```bash
-postd stop && postd start
+post daemon stop && post daemon start
 ```
 
 ## Debugging Hooks
@@ -180,8 +180,8 @@ postd stop && postd start
 Run daemon in foreground to see hook output:
 
 ```bash
-postd stop
-postd start --foreground
+post daemon stop
+post daemon run
 ```
 
 Hook stdout/stderr appears in daemon logs.

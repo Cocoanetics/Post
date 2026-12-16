@@ -43,8 +43,9 @@ cp -R /tmp/Post/Skills/post ~/Developer/Skills/post
 
 2. **Start daemon:**
    ```bash
-   postd start
+   post daemon start
    ```
+   (`postd start` does the same: `postd` is an alias for `post daemon`.)
 
 3. **Create scoped API key:**
    ```bash

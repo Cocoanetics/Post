@@ -15,15 +15,20 @@ import Logging
 import PostServer
 import SwiftMCP
 
-@main
+/// The daemon's commands as the binary offers them when started as `postd`
+/// (see `PostEntryPoint`): `postd start|stop|reload|status|run`, with a bare
+/// `postd` starting the daemon in the background as it always has.
+/// `post daemon …` reaches the same commands through `PostCLI.Daemon`.
 struct PostDaemon: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
-        commandName: "postd",
+        commandName: DaemonCommandLine.aliasName,
         abstract: "Post IMAP daemon",
         version: postVersion,
-        subcommands: [Start.self, Stop.self, Reload.self, Status.self],
+        subcommands: subcommands,
         defaultSubcommand: Start.self
     )
+
+    static let subcommands: [ParsableCommand.Type] = [Start.self, Stop.self, Reload.self, Status.self, Run.self]
 }
 
 extension PostDaemon {
@@ -31,12 +36,12 @@ extension PostDaemon {
         static let configuration = CommandConfiguration(abstract: "Start the daemon")
         private static let daemonLogRelativePath = "clawd/mail-room/log/postd-idle.log"
 
-        @Flag(name: .long, help: "Run the daemon in the foreground (useful for debugging).")
+        @Flag(name: .long, help: "Run the daemon in the foreground (the same as `run`).")
         var foreground: Bool = false
 
         func run() async throws {
             if foreground {
-                try await runForeground()
+                try await Self.runForeground()
             } else {
                 bootstrapDaemonLogging(level: .info)
                 try launchDetachedProcess()
@@ -45,8 +50,9 @@ extension PostDaemon {
 
         private func launchDetachedProcess() throws {
             let process = Process()
-            process.executableURL = try ExecutablePathResolver.currentExecutableURL()
-            process.arguments = ["start", "--foreground"]
+            let executableURL = try ExecutablePathResolver.currentExecutableURL()
+            process.executableURL = executableURL
+            process.arguments = DaemonCommandLine.runArguments(forExecutable: executableURL)
             process.currentDirectoryURL = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
 
             let devNull = URL(fileURLWithPath: "/dev/null")
@@ -80,7 +86,7 @@ extension PostDaemon {
             logger.info("postd started in background (PID \(expectedPID)).")
         }
 
-        private func runForeground() async throws {
+        static func runForeground() async throws {
             // Ignore SIGPIPE to prevent crashes on broken sockets and pipes
             signal(SIGPIPE, SIG_IGN)
 
@@ -115,7 +121,7 @@ extension PostDaemon {
                 daemonLogger.error("Failed to authorize API key scopes at startup: \(String(describing: error))")
                 throw ValidationError(
                     """
-                    Unable to access API key scopes in Keychain. Authorize postd for "Post API Keys" and start again.
+                    Unable to access API key scopes in Keychain. Authorize post for "Post API Keys" and start again.
                     Underlying error: \(error.localizedDescription)
                     """
                 )
@@ -169,6 +175,16 @@ extension PostDaemon {
     
     }
 
+    struct Run: AsyncParsableCommand {
+        static let configuration = CommandConfiguration(
+            abstract: "Run the daemon in the foreground (for launchd, systemd or debugging)"
+        )
+
+        func run() async throws {
+            try await Start.runForeground()
+        }
+    }
+
     struct Stop: AsyncParsableCommand {
         static let configuration = CommandConfiguration(abstract: "Stop a running daemon")
 
@@ -181,7 +197,7 @@ extension PostDaemon {
                 return
             }
 
-            guard PIDFileManager.isPostdProcess(pid) else {
+            guard PIDFileManager.isDaemonProcess(pid) else {
                 logger.warning("Stale PID file found for PID \(pid) (not a postd process). Removing it.")
                 try PIDFileManager.removePIDFile()
                 return
@@ -221,7 +237,7 @@ extension PostDaemon {
                 throw ExitCode.failure
             }
 
-            guard PIDFileManager.isPostdProcess(pid) else {
+            guard PIDFileManager.isDaemonProcess(pid) else {
                 logger.warning("Stale PID file found for PID \(pid) (not a postd process).")
                 try PIDFileManager.removePIDFile()
                 throw ExitCode.failure
@@ -247,7 +263,7 @@ extension PostDaemon {
                 return
             }
 
-            if PIDFileManager.isPostdProcess(pid) {
+            if PIDFileManager.isDaemonProcess(pid) {
                 logger.info("postd is running (PID \(pid)).")
             } else {
                 logger.warning("postd is not running (stale PID file for PID \(pid)).")
@@ -259,7 +275,7 @@ extension PostDaemon {
 enum ExecutablePathResolver {
     static func currentExecutableURL(
         bundleExecutableURL: URL? = Bundle.main.executableURL,
-        argv0: String = CommandLine.arguments.first ?? "postd",
+        argv0: String = CommandLine.arguments.first ?? "post",
         environment: [String: String] = ProcessInfo.processInfo.environment,
         currentDirectoryPath: String = FileManager.default.currentDirectoryPath
     ) throws -> URL {
@@ -280,7 +296,7 @@ enum ExecutablePathResolver {
         )
 
         guard let executableURL else {
-            throw ValidationError("Unable to locate the current postd executable for background relaunch.")
+            throw ValidationError("Unable to locate the current post executable for background relaunch.")
         }
 
         return executableURL
@@ -334,7 +350,7 @@ enum PIDFileManager {
             return
         }
 
-        if isPostdProcess(pid) {
+        if isDaemonProcess(pid) {
             throw ValidationError("postd is already running (PID \(pid)).")
         }
 
@@ -379,13 +395,19 @@ enum PIDFileManager {
         return errno == EPERM
     }
 
-    /// Confirms `pid` both exists and is actually running the `postd` executable.
+    /// Confirms `pid` both exists and is actually running the Post daemon.
     ///
     /// PIDs are reused across reboots, so a PID file left over from a previous run can end up
     /// pointing at an unrelated process. `kill(pid, 0)` alone can't tell the two apart, so this
-    /// also resolves the target's executable path and checks its name before the PID is trusted
+    /// also checks the target's executable name and its command line before the PID is trusted
     /// or signalled.
-    static func isPostdProcess(_ pid: Int32) -> Bool {
+    ///
+    /// The executable name alone no longer decides it: one `post` binary is both the CLI and
+    /// the daemon, and the kernel reports a daemon started through the `postd` symlink under
+    /// the symlink's target, `post`. So the command line must be one that runs the daemon
+    /// (`post daemon run`, `postd start --foreground`, …), which a CLI invocation such as
+    /// `post list` that happens to have the stale PID is not.
+    static func isDaemonProcess(_ pid: Int32) -> Bool {
         guard pid > 0, kill(pid, 0) == 0 else {
             return false
         }
@@ -394,7 +416,18 @@ enum PIDFileManager {
             return false
         }
 
-        return URL(fileURLWithPath: path).lastPathComponent == "postd"
+        let executableName = URL(fileURLWithPath: path).lastPathComponent
+        guard DaemonCommandLine.executableNames.contains(executableName) else {
+            return false
+        }
+
+        guard let arguments = arguments(forPID: pid) else {
+            // Unreadable command line: trust only a binary that is itself named `postd`,
+            // which can be nothing but the daemon (or a pre-merge install of it).
+            return executableName == DaemonCommandLine.aliasName
+        }
+
+        return DaemonCommandLine.runsDaemon(arguments)
     }
 
     #if canImport(Darwin)
@@ -407,6 +440,38 @@ enum PIDFileManager {
         }
         return String(decoding: buffer[0..<Int(length)].map { UInt8(bitPattern: $0) }, as: UTF8.self)
     }
+
+    /// The process's `argv`, read with `KERN_PROCARGS2`: an `Int32` argc, the executable path,
+    /// NUL padding, then argc NUL-terminated arguments.
+    static func arguments(forPID pid: Int32) -> [String]? {
+        var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
+        var size = 0
+        guard sysctl(&mib, UInt32(mib.count), nil, &size, nil, 0) == 0, size > MemoryLayout<Int32>.size else {
+            return nil
+        }
+
+        var buffer = [UInt8](repeating: 0, count: size)
+        guard sysctl(&mib, UInt32(mib.count), &buffer, &size, nil, 0) == 0, size > MemoryLayout<Int32>.size else {
+            return nil
+        }
+
+        let argc = buffer.withUnsafeBytes { Int($0.loadUnaligned(as: Int32.self)) }
+        var index = MemoryLayout<Int32>.size
+
+        // Skip the executable path and the NULs that pad it.
+        while index < size, buffer[index] != 0 { index += 1 }
+        while index < size, buffer[index] == 0 { index += 1 }
+
+        var arguments: [String] = []
+        while arguments.count < argc, index < size {
+            let start = index
+            while index < size, buffer[index] != 0 { index += 1 }
+            arguments.append(String(decoding: buffer[start..<index], as: UTF8.self))
+            index += 1
+        }
+
+        return arguments.count == argc ? arguments : nil
+    }
     #else
     private static func executablePath(forPID pid: Int32) -> String? {
         guard let target = try? FileManager.default.destinationOfSymbolicLink(atPath: "/proc/\(pid)/exe") else {
@@ -414,6 +479,19 @@ enum PIDFileManager {
         }
 
         return strippingDeletedSuffix(from: target)
+    }
+
+    /// The process's `argv` from `/proc/<pid>/cmdline`, whose arguments end in NUL each.
+    static func arguments(forPID pid: Int32) -> [String]? {
+        guard let data = FileManager.default.contents(atPath: "/proc/\(pid)/cmdline"), !data.isEmpty else {
+            return nil
+        }
+
+        var parts = data.split(separator: 0, omittingEmptySubsequences: false)
+        if parts.last?.isEmpty == true {
+            parts.removeLast()
+        }
+        return parts.map { String(decoding: $0, as: UTF8.self) }
     }
     #endif
 

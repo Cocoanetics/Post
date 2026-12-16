@@ -1,6 +1,6 @@
 # Post CLI User Guide
 
-The `post` command-line tool communicates with a running `postd` daemon to search, read, download, and manage email. It discovers the daemon automatically via Bonjour — no configuration needed.
+The `post` command-line tool communicates with a running Post daemon (`post daemon start`) to search, read, download, and manage email. It discovers the daemon automatically via Bonjour — no configuration needed.
 
 All commands support `--server <id>` to target a specific mail server. If omitted, the first configured server is used. Most commands also accept `--json` for machine-readable output.
 
