@@ -67,7 +67,7 @@ not against an administrator.
 sudo useradd --system --home-dir /var/lib/post --shell /usr/sbin/nologin post
 sudo install -d -o post -g post -m 0700 /var/lib/post
 
-# 2. The binaries
+# 2. The binary (the CLI and the daemon in one)
 sudo install -m 0755 .build/release/post /usr/local/bin/
 
 # 3. The unit (keeps /var/lib/post owned by post, mode 0700)
