@@ -122,7 +122,7 @@ public final class CredentialStore: Sendable {
                 }
                 return StoredCredential(
                     id: entry.account, host: host, port: entry.attributes.port ?? 993, username: username,
-                    type: type, security: entry.attributes.security)
+                    type: type, security: entry.attributes.security, isOAuth: entry.attributes.isOAuth)
             }
             .sorted { $0.id.localizedCaseInsensitiveCompare($1.id) == .orderedAscending }
     }
@@ -153,6 +153,18 @@ public final class CredentialStore: Sendable {
         public let username: String
         public let type: CredentialType
         public let security: ConnectionSecurity?
+        /// The login is an OAuth authorization rather than a password.
+        public let isOAuth: Bool
+
+        public init(id: String, host: String, port: Int, username: String, type: CredentialType, security: ConnectionSecurity?, isOAuth: Bool = false) {
+            self.id = id
+            self.host = host
+            self.port = port
+            self.username = username
+            self.type = type
+            self.security = security
+            self.isOAuth = isOAuth
+        }
     }
 
     public enum CredentialStoreError: Error, LocalizedError {

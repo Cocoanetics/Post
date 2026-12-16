@@ -76,7 +76,8 @@ final class DaemonConnectionTests: XCTestCase {
             host: "imap.example.invalid", port: 993, username: "me", password: "unused")
         let server = PostServer(
             configuration: PostConfiguration(servers: [serverID: .init(credentials: inline)], httpPort: nil),
-            apiKeyStore: APIKeyStore(store: InMemorySecretStore()))
+            secretStore: InMemorySecretStore(),
+            configurationFile: URL(fileURLWithPath: "/nonexistent/post-test.json"))
         _ = try await server.primeAPIKeyScopes()
 
         let transport = UnixSocketTransport(server: server, path: socketPath)

@@ -14,7 +14,8 @@ final class APIKeyEraTests: XCTestCase {
     private let otherID = "api-key-era-test-other"
 
     private func makeServer() throws -> (PostServer, token: String) {
-        let keys = APIKeyStore(store: InMemorySecretStore())
+        let secrets = InMemorySecretStore()
+        let keys = APIKeyStore(store: secrets)
         let record = try keys.createKey(allowedServerIDs: [allowedID])
         let inline = PostConfiguration.ServerConfiguration.Credentials(
             host: "imap.example.invalid", port: 993, username: "me", password: "unused")
@@ -24,7 +25,9 @@ final class APIKeyEraTests: XCTestCase {
                 otherID: .init(credentials: inline),
             ],
             httpPort: nil)
-        return (PostServer(configuration: configuration, apiKeyStore: keys), record.token)
+        return (PostServer(
+            configuration: configuration, secretStore: secrets,
+            configurationFile: URL(fileURLWithPath: "/nonexistent/post-test.json")), record.token)
     }
 
     private func connect(

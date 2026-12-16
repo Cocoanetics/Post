@@ -58,9 +58,9 @@ final class CredentialCommandTests: XCTestCase {
         XCTAssertEqual(imapFallback.port, 993)
     }
 
-    func testSMTPFallbackUsesKeychainIMAPLogin() {
+    func testSMTPFallbackUsesStoredIMAPLogin() {
         let fallback = CredentialProtocol.fallbackCredentials(
-            for: .smtp, server: .init(), keychainIMAP: (host: "imap.kc", username: "kc-user"))
+            for: .smtp, server: .init(), storedIMAP: (host: "imap.kc", username: "kc-user"))
         XCTAssertEqual(fallback.host, "imap.kc")
         XCTAssertEqual(fallback.username, "kc-user")
         XCTAssertNil(fallback.port)

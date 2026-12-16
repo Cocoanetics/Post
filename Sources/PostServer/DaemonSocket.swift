@@ -1,3 +1,10 @@
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Musl)
+import Musl
+#endif
 import Foundation
 
 /// Where the daemon's Unix-domain socket lives. The daemon listens there and the CLI
@@ -111,6 +118,55 @@ public enum DaemonSocket {
         }
     }
 
+    /// Refuses a socket folder that lets someone other than the daemon's user or root put
+    /// a file there: one writable by group or others (a sticky bit does not excuse it, since
+    /// another user could still create the socket before the daemon does), or one owned by
+    /// another user. Passwords travel over the socket, so the daemon checks this before it
+    /// listens. The default folders, created `0700`, pass.
+    ///
+    /// - Parameter ownerUID: The daemon's effective user ID.
+    public static func validateDirectory(forSocketAt path: String, ownerUID: UInt32 = UInt32(geteuid())) throws {
+        let directory = URL(fileURLWithPath: path).deletingLastPathComponent().path
+        var info = stat()
+        guard stat(directory, &info) == 0 else {
+            throw DaemonSocketError.cannotInspect(path: directory, reason: String(cString: strerror(errno)))
+        }
+        guard (info.st_mode & S_IFMT) == S_IFDIR else {
+            throw DaemonSocketError.notADirectory(path: directory)
+        }
+        let owner = UInt32(info.st_uid)
+        guard owner == ownerUID || owner == 0 else {
+            throw DaemonSocketError.directoryWrongOwner(path: directory, owner: owner, expected: ownerUID)
+        }
+        let mode = UInt32(info.st_mode) & 0o7777
+        guard mode & 0o022 == 0 else {
+            throw DaemonSocketError.directoryWritableByOthers(path: directory, mode: mode)
+        }
+    }
+
+    /// Refuses to talk to a socket that may have been planted: the file at `path` must be a
+    /// socket owned by the current user or root (checked with `lstat`, so a symbolic link is
+    /// refused too). The CLI checks this before it sends a password or manages API keys.
+    ///
+    /// - Parameter currentUID: The calling process's effective user ID.
+    public static func verifySocketOwner(at path: String, currentUID: UInt32 = UInt32(geteuid())) throws {
+        var info = stat()
+        guard lstat(path, &info) == 0 else {
+            let code = errno
+            if code == ENOENT {
+                throw DaemonSocketError.socketMissing(path: path)
+            }
+            throw DaemonSocketError.cannotInspect(path: path, reason: String(cString: strerror(code)))
+        }
+        guard (info.st_mode & S_IFMT) == S_IFSOCK else {
+            throw DaemonSocketError.notASocket(path: path)
+        }
+        let owner = UInt32(info.st_uid)
+        guard owner == currentUID || owner == 0 else {
+            throw DaemonSocketError.socketWrongOwner(path: path, owner: owner, expected: currentUID)
+        }
+    }
+
     private static func expand(_ path: String, homeDirectory: URL) throws -> String {
         var expanded = path
         if expanded == "~" {
@@ -130,6 +186,12 @@ public enum DaemonSocketError: Error, LocalizedError, Equatable, Sendable {
     case relativePath(path: String)
     case notADirectory(path: String)
     case cannotCreateDirectory(path: String, reason: String)
+    case cannotInspect(path: String, reason: String)
+    case directoryWritableByOthers(path: String, mode: UInt32)
+    case directoryWrongOwner(path: String, owner: UInt32, expected: UInt32)
+    case socketMissing(path: String)
+    case notASocket(path: String)
+    case socketWrongOwner(path: String, owner: UInt32, expected: UInt32)
 
     public var errorDescription: String? {
         switch self {
@@ -144,6 +206,31 @@ public enum DaemonSocketError: Error, LocalizedError, Equatable, Sendable {
             return "The daemon socket's folder \(path) exists and is not a folder."
         case .cannotCreateDirectory(let path, let reason):
             return "Could not create the daemon socket's folder \(path): \(reason)"
+        case .cannotInspect(let path, let reason):
+            return "Could not inspect \(path): \(reason)"
+        case .directoryWritableByOthers(let path, let mode):
+            return """
+                Refusing to listen in \(path): its mode \(String(mode, radix: 8)) lets other users create files there \
+                (a sticky bit does not prevent that), so they could put their own socket in the daemon's place. \
+                Run `chmod go-w \(path)` or set "socketPath" in ~/.post.json to a folder only you can write to.
+                """
+        case .directoryWrongOwner(let path, let owner, let expected):
+            return """
+                Refusing to listen in \(path): it belongs to user \(owner), not to the daemon's user (\(expected)) or root. \
+                Set "socketPath" in ~/.post.json to a folder of your own.
+                """
+        case .socketMissing(let path):
+            return """
+                The Post daemon is not running: there is no socket at \(path). Managing API keys and credentials \
+                needs the daemon; start it with `post daemon start`, or check "socketPath" in ~/.post.json.
+                """
+        case .notASocket(let path):
+            return "Refusing to use \(path): it is not a socket (symbolic links are not followed)."
+        case .socketWrongOwner(let path, let owner, let expected):
+            return """
+                Refusing to use the daemon socket \(path): it belongs to user \(owner), not to you (\(expected)) or root, \
+                so it may not be your daemon. Nothing was sent.
+                """
         }
     }
 }

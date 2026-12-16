@@ -180,7 +180,7 @@ Template variables for `--exec`: `{uid}`, `{from}`, `{subject}`, `{date}`
 
 ### Credential Management
 
-Credentials are stored in the secret store: the login Keychain on macOS, an encrypted file on Linux (see [Post on Linux](Linux.md)).
+Credentials are stored in the daemon's secret store: the login Keychain on macOS, an encrypted file on Linux (see [Post on Linux](Linux.md)). Only the daemon reads and writes it: these commands ask the running daemon over its local Unix socket, and with no daemon running they tell you to start it (`post daemon start`). The CLI prompts for the password (or runs the OAuth browser sign-in) and sends only the result; the next connection uses the new login. The daemon accepts these requests only over its socket, from its own user, root or the configured `adminGroup` (see [Managing API keys and credentials](Daemon.md#managing-api-keys-and-credentials)).
 
 #### `post credential set` — Store credentials
 
@@ -218,14 +218,30 @@ If the provider revokes the grant, commands fail with a message asking you to ru
 #### `post credential list` — List stored credentials
 
 ```bash
-post credential list
+post credential list                   # both kinds
+post credential list --protocol smtp   # only SMTP logins
 ```
+
+Shows server, protocol, username, security (`oauth` for an OAuth login) and host; never a password or token.
 
 #### `post credential delete` — Remove credentials
 
 ```bash
 post credential delete --server work
+post credential delete --server work --protocol smtp
 ```
+
+### API Keys
+
+Scoped API keys limit which servers (and whether IMAP and/or SMTP) an MCP client may use. Like credentials, they live in the daemon's secret store and are managed through the running daemon, over its local socket only.
+
+```bash
+post api-key create --servers work --scopes imap,smtp   # prints the token once
+post api-key list
+post api-key delete --token xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx
+```
+
+A new key works, and a deleted key is refused, from the very next request. Once any key exists, every MCP client — the `post` CLI included — must send one (`--token`, `POST_API_KEY` or `.env`); managing keys and credentials needs none, since the daemon authorizes it on the caller's user.
 
 ### Drafting & Sending
 

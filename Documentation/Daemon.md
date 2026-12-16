@@ -8,15 +8,18 @@ The Post daemon is the heart of Post. It maintains persistent IMAP connections t
 # 1. Build
 swift build -c release
 
-# 2. Configure a server
-post credential set --server mymail --host imap.example.com --port 993 --username you@example.com
-
-# 3. Create config
+# 2. Create config (optional: a server with a stored login is picked up without it)
 echo '{ "servers": { "mymail": {} } }' > ~/.post.json
 
-# 4. Start the daemon
+# 3. Start the daemon (it starts without any configured server too)
 post daemon start
+
+# 4. Store the server's login through the daemon
+post credential set --server mymail --host imap.example.com --port 993 --username you@example.com
 ```
+
+Only the daemon reads and writes the secret store, so `post credential …` and `post api-key …`
+need it running (see [Managing API keys and credentials](#managing-api-keys-and-credentials)).
 
 ## Commands
 
@@ -88,6 +91,7 @@ Each key is a **server ID** — a short name you'll use with `--server` in the C
 |-------|------|---------|-------------|
 | `httpPort` | `Int` | — | Enable HTTP+SSE transport on this port (in addition to the socket and Bonjour) |
 | `socketPath` | `String` | see [Unix socket](#unix-socket-always-on) | Where the daemon's Unix socket lives; an absolute path or one starting with `~/` |
+| `adminGroup` | `String` or `Int` | — | A group (name or ID) whose members may manage API keys and credentials over the socket; the socket is then created `0660` with this group (see [Managing API keys and credentials](#managing-api-keys-and-credentials)) |
 
 ## IMAP Connections
 
@@ -156,6 +160,9 @@ Credentials are resolved in this order:
 
 ### Secret store (recommended)
 
+These commands ask the running daemon, which stores the login and uses it from the next
+connection on: no reload needed. Without a daemon they say so and ask you to start it.
+
 ```bash
 # Store credentials
 post credential set --server work \
@@ -179,11 +186,11 @@ post credential delete --server work --protocol smtp
 post credential delete --server work
 ```
 
-`--protocol imap|smtp` (default `imap`) selects which login is stored. For SMTP, missing host, port and username fall back to the server's `smtp.credentials` in `~/.post.json`, then to its IMAP host and username; you are prompted only for what is still missing.
+`--protocol imap|smtp` (default `imap`) selects which login is stored. For SMTP, missing host, port and username fall back to the server's `smtp.credentials` in `~/.post.json`, then to its stored IMAP host and username; the daemon works these out and you are prompted only for what is still missing. If `~/.post.json` lists servers, a new login must be for one of them (a typo guard); without a list any server ID goes, and a server with a stored IMAP login is configured from then on.
 
 `--security tls|starttls` is stored with the credential. When omitted, the mode follows the port: IMAP 993 and SMTP 465 use implicit TLS, anything else uses STARTTLS.
 
-The password is prompted interactively (or pass `--password` for scripted setup). Credentials are stored in the login Keychain on macOS and in the encrypted secret store on Linux.
+The password is prompted interactively (or pass `--password` for scripted setup) and sent to the daemon over its socket. Credentials are stored in the login Keychain on macOS and in the encrypted secret store on Linux. `post credential list` shows hosts and usernames, never passwords or tokens.
 
 ### Inline credentials
 
@@ -209,6 +216,57 @@ For testing, credentials can be specified directly in the config:
 
 ⚠️ Inline passwords are stored in plain text. Use the secret store for production setups.
 
+## Managing API keys and credentials
+
+The daemon is the only process that reads or writes secrets: API keys, IMAP/SMTP passwords and
+OAuth tokens. `post api-key create|list|delete` and `post credential set|add-oauth|delete|list`
+call management tools of the running daemon; the CLI prompts for passwords and runs the OAuth
+browser sign-in itself, and sends only the result.
+
+- **Immediate effect.** A new API key works on the very next request, and a deleted key is
+  refused on the very next request. Creating the first key makes keys required for every MCP
+  client at once. A stored or deleted login is used from the next connection on: the daemon
+  rereads the configuration, closes that server's connections and restarts its IDLE watch.
+- **Only over the socket.** The management tools are accepted only over the daemon's Unix
+  socket, where the kernel reports the caller's user and group. They are refused over
+  TCP/Bonjour and HTTP (and for in-process callers), whatever API key is sent; an API key never
+  grants them, and they ignore any API key sent with them.
+- **Only for these callers.** Over the socket, the caller must be the daemon's own user, root,
+  or, when `adminGroup` is set, a process whose effective group is that group.
+- **Socket checks.** The daemon refuses to start if the socket's folder is writable by group or
+  others (a sticky bit doesn't excuse it) or belongs to someone other than the daemon's user or
+  root, so nobody else can put a socket in its place. The default folders pass. Before sending
+  anything, the CLI checks that the socket file belongs to the current user or root, so a socket
+  planted by another user never receives a password.
+
+### Trust model
+
+Scoped API keys restrict callers that connect over TCP or HTTP: remote agents, containers,
+anything that is not running as you on this machine. A process running as the daemon's own OS
+user is trusted as that user, like any other tool that user runs: it can manage keys and
+credentials over the socket. Scoped keys cannot contain a same-user process that has a shell,
+and the socket does not pretend to. To keep an agent in its scope, run it as another user, in a
+container, or on another machine, and give it a scoped key.
+
+### `adminGroup`
+
+```json
+{ "adminGroup": "postadmin", "socketPath": "/run/post/postd.sock" }
+```
+
+With `adminGroup` (a group name or numeric ID) the socket is created with mode `0660` and that
+group, and callers whose effective group ID is that group may manage keys and credentials too.
+The kernel reports only the caller's effective (primary) group, not its supplementary groups: a
+user whose primary group is another one runs the CLI with the admin group as effective group,
+e.g. `sg postadmin -c 'post api-key list'`.
+The socket's folder must let the group reach the socket (e.g. `0750`, owned by the daemon's
+user and that group) and must not be writable by the group. The daemon refuses to start if the
+group does not exist.
+
+The CLI checks that the socket belongs to the current user or root. A group member's CLI
+therefore refuses a socket owned by another, non-root daemon user; run the CLI as the daemon's
+user (`sudo -u post -H post …`) in that case.
+
 ## Transports
 
 The daemon exposes its MCP server through up to three transports. They all serve the same tools.
@@ -225,7 +283,7 @@ The socket path, in this order:
 
 The daemon and the CLI work the path out the same way, so they agree as long as they run as the same user with the same `~/.post.json` and environment. The daemon creates the socket's folder with mode `0700` if it does not exist, replaces a socket left behind by a crashed daemon, and removes the socket when it stops. `post daemon status` shows the path. A socket path may be at most 103 bytes long on macOS and 107 on Linux; the daemon refuses to start with a longer one and says so. A changed `socketPath` takes effect when the daemon restarts, not on `reload`.
 
-API keys are checked on the socket as on every other transport.
+API keys are checked on the socket as on every other transport. The daemon refuses a socket folder that other users could write to (see [Managing API keys and credentials](#managing-api-keys-and-credentials)); with `adminGroup` set, the socket is `0660` with that group.
 
 ### Bonjour + TCP (macOS)
 

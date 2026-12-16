@@ -61,7 +61,7 @@ The daemon holds all IMAP connections. Both the CLI and AI agents talk to the da
 ## Key Features
 
 ### 🔐 Secure Credential Storage
-Store credentials directly in config (simple) or in the secret store (recommended): the login Keychain on macOS, an encrypted file on Linux — credentials never leave your machine. See [Post on Linux](Documentation/Linux.md).
+Store credentials directly in config (simple) or in the secret store (recommended): the login Keychain on macOS, an encrypted file on Linux — credentials never leave your machine. Only the daemon reads and writes the secret store; `post credential …` and `post api-key …` ask the running daemon over its local socket. See [Post on Linux](Documentation/Linux.md).
 
 ### 📝 Markdown Email Drafts
 Draft rich HTML emails from plain markdown files. Post handles the conversion and creates drafts in your mail client, ready to review and send.
@@ -106,18 +106,24 @@ CI builds on macOS with Swift 6.4 and on Linux with the pinned `swift:6.4.2-jamm
 # Build
 swift build
 
-# Add credentials to the secret store (Keychain on macOS)
+# Optional: create config (servers with a stored login are picked up without it)
+echo '{ "servers": { "personal": {} } }' > ~/.post.json
+
+# Start the daemon: it alone keeps the secrets, so it runs first
+post daemon start
+
+# Add credentials to the daemon's secret store (Keychain on macOS)
 post credential set --server personal --host imap.gmail.com --port 993
 
 # Optional: a separate SMTP login for sending
 post credential set --server personal --protocol smtp --host smtp.gmail.com
-
-# Create config
-echo '{ "servers": { "personal": {} } }' > ~/.post.json
-
-# Start the daemon
-post daemon start
 ```
+
+Managing credentials and API keys needs the running daemon. The daemon accepts these requests
+only over its local Unix socket, from its own user, root or a configured `adminGroup` — never
+over TCP/Bonjour or HTTP, whatever API key is sent. Scoped API keys restrict agents that connect
+over TCP or HTTP (remote agents, containers); a process running as your own user is trusted as
+you, like any other program you run. See [Managing API keys and credentials](Documentation/Daemon.md#managing-api-keys-and-credentials).
 
 📖 **[Daemon Setup & Configuration →](Documentation/Daemon.md)** — configuration options, IMAP IDLE, Launch Agent setup, credential management
 

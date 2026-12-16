@@ -8,7 +8,7 @@ public actor IMAPConnectionManager {
     /// connections per user (Dovecot 10 per IP, Gmail 15).
     public static let extraConnectionsPerServer = 2
 
-    private let configuration: PostConfiguration
+    private var configuration: PostConfiguration
     private var connections: [String: IMAPServer] = [:]
     /// In-flight connection tasks so concurrent callers share a single attempt.
     private var pendingConnections: [String: Task<IMAPServer, Error>] = [:]
@@ -49,6 +49,31 @@ public actor IMAPConnectionManager {
                     command: config?.command
                 )
             }
+    }
+
+    /// The configuration connections are made from.
+    public func currentConfiguration() -> PostConfiguration {
+        configuration
+    }
+
+    /// Switches to `configuration` for connections made from now on. Open connections are
+    /// kept; `dropConnections(for:)` closes those of an account whose login changed.
+    public func updateConfiguration(_ configuration: PostConfiguration) {
+        self.configuration = configuration
+    }
+
+    /// Closes the account's connections (the primary one and the extra connections made
+    /// through it) and cancels a connection attempt in flight, so the next use logs in
+    /// again with the login stored now.
+    public func dropConnections(for serverId: String) async {
+        pendingConnections.removeValue(forKey: serverId)?.cancel()
+        if let existing = connections.removeValue(forKey: serverId) {
+            do {
+                try await existing.disconnect()
+            } catch {
+                logger.warning("Disconnect failed for \(serverId): \(String(describing: error))")
+            }
+        }
     }
 
     public func defaultServerID() -> String? {
