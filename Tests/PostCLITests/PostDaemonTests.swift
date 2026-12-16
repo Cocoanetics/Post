@@ -226,3 +226,18 @@ final class PIDFileManagerIdentityTests: XCTestCase {
         )
     }
 }
+
+/// The daemon must not log what travels over its transports: passwords, tokens, API keys.
+final class DaemonLogLevelTests: XCTestCase {
+    func testSwiftMCPTransportsDoNotTraceMessages() {
+        for label in [
+            "com.cocoanetics.SwiftMCP.UnixSocketTransport",
+            "com.cocoanetics.SwiftMCP.TCPBonjourTransport",
+            "com.cocoanetics.SwiftMCP.HTTPSSETransport",
+            "com.cocoanetics.SwiftMCP.StdioTransport",
+        ] {
+            XCTAssertEqual(DaemonLogLevel.level(forLabel: label), .debug, label)
+        }
+        XCTAssertEqual(DaemonLogLevel.level(forLabel: "com.cocoanetics.Post.PostServer"), .trace)
+    }
+}

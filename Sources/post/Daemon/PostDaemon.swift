@@ -100,7 +100,7 @@ extension PostDaemon {
             #if canImport(OSLog)
             LoggingSystem.bootstrap { label in
                 var handler = OSLogHandler(label: label)
-                handler.logLevel = .trace
+                handler.logLevel = DaemonLogLevel.level(forLabel: label)
                 return handler
             }
             #else
@@ -108,7 +108,7 @@ extension PostDaemon {
             // (systemd → journald, Docker → docker logs, manual → pipe to file).
             LoggingSystem.bootstrap { label in
                 var handler = StreamLogHandler.standardError(label: label)
-                handler.logLevel = .trace
+                handler.logLevel = DaemonLogLevel.level(forLabel: label)
                 return handler
             }
             #endif
@@ -571,6 +571,20 @@ enum PIDFileManager {
             return path
         }
         return String(path.dropLast(deletedSuffix.count))
+    }
+}
+
+/// The log level of each logger in the running daemon.
+enum DaemonLogLevel {
+    /// SwiftMCP's loggers, whose `.trace` output is every message on the wire.
+    static let swiftMCPLabelPrefix = "com.cocoanetics.SwiftMCP"
+
+    /// Post's own loggers log everything (OSLog and journald filter further). SwiftMCP's
+    /// transports trace each JSON-RPC message in full, which would put passwords sent to
+    /// `setCredential`, OAuth tokens, new API keys and every client's access token into the
+    /// log, so they stop at `.debug`.
+    static func level(forLabel label: String) -> Logger.Level {
+        label.hasPrefix(swiftMCPLabelPrefix) ? .debug : .trace
     }
 }
 
