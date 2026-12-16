@@ -244,7 +244,13 @@ public final class FileSecretStore: SecretStore, @unchecked Sendable {
         }
         do {
             defer { close(fd) }
+            fchmod(fd, 0o600)
             try Self.writeAll(Data(encoded.utf8), to: fd, path: keyFileURL.path)
+            // The key must be durable before any store sealed with it is: a store
+            // that survives a crash without its key can never be read again.
+            guard fsync(fd) == 0 else {
+                throw SecretStoreError.io(path: keyFileURL.path, operation: "sync", errno: errno)
+            }
         } catch {
             unlink(keyFileURL.path)
             throw error
