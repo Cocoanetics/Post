@@ -161,7 +161,13 @@ public actor IMAPConnectionManager {
 
         // If there's already a connection attempt in flight, join it
         if let pending = pendingConnections[serverId] {
-            return try await pending.value
+            let result = try await pending.value
+            // The caller that started this attempt caches its result, or disconnects it when
+            // `dropConnections(for:)` ran meanwhile. Don't hand out a discarded connection.
+            if pendingConnections[serverId] == pending || connections[serverId] === result {
+                return result
+            }
+            return try await connection(for: serverId)
         }
 
         // Create the server and start connecting.
