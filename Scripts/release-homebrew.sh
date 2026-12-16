@@ -1,15 +1,51 @@
 #!/bin/bash
-# Points the Homebrew formula (cocoanetics/tap/post) at the release tag's
-# source tarball. Safe to re-run: a formula already on this version is left alone.
+# Writes the Homebrew formula (cocoanetics/tap/post) from
+# Scripts/homebrew/post.rb.template, pointed at the signed binary zip that
+# release-binaries.sh uploaded to the release. The whole formula comes from the
+# template, so formula changes are reviewed in Post's pull requests.
+# Safe to re-run: a formula that already matches is left alone.
+#
+# The sha256 is that of the zip on the release, downloaded here. For a dry run
+# before the release has it, POST_RELEASE_ZIP=<local zip> hashes that file instead.
 
 source "$(dirname "$0")/release-lib.sh"
 
 TAP="Cocoanetics/homebrew-tap"
 FORMULA="Formula/post.rb"
-URL="https://github.com/Cocoanetics/Post/archive/refs/tags/$TAG.tar.gz"
+TEMPLATE="$(cd "$(dirname "$0")" && pwd)/homebrew/post.rb.template"
+ZIP_NAME="post-$VERSION-macos.zip"
+URL="https://github.com/Cocoanetics/Post/releases/download/$TAG/$ZIP_NAME"
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
+
+if [[ -n "${POST_RELEASE_ZIP:-}" ]]; then
+    [[ "$DRY_RUN" == 1 ]] || { echo "POST_RELEASE_ZIP is only for dry runs" >&2; exit 64; }
+    SHA=$(shasum -a 256 "$POST_RELEASE_ZIP" | cut -d' ' -f1)
+elif curl -fsSL --retry 5 --retry-delay 5 -o "$work/$ZIP_NAME" "$URL"; then
+    SHA=$(shasum -a 256 "$work/$ZIP_NAME" | cut -d' ' -f1)
+elif [[ "$DRY_RUN" == 1 ]]; then
+    echo "[dry run] $URL is not available yet; using a placeholder sha256" >&2
+    SHA=$(printf '0%.0s' {1..64})
+else
+    echo "Could not download $URL; run Scripts/release-binaries.sh first" >&2
+    exit 1
+fi
+
+sed -e "s|@URL@|$URL|" -e "s|@VERSION@|$VERSION|" -e "s|@SHA256@|$SHA|" "$TEMPLATE" >"$work/post.rb"
+if grep -q '@[A-Z0-9]*@' "$work/post.rb"; then
+    echo "Unfilled placeholder in $TEMPLATE:" >&2
+    grep -n '@[A-Z0-9]*@' "$work/post.rb" >&2
+    exit 1
+fi
+if command -v ruby >/dev/null; then
+    ruby -c "$work/post.rb" >/dev/null
+fi
+
+if [[ "$DRY_RUN" == 1 ]]; then
+    echo "[dry run] $FORMULA for $TAG:"
+    cat "$work/post.rb"
+fi
 
 # Capture the branch tip before reading the formula, and pass that same OID as
 # expectedHeadOid. If the tap advances meanwhile, the mutation fails and we
@@ -18,27 +54,13 @@ attempts=0
 while true; do
     attempts=$((attempts + 1))
     head=$(branch_head "$TAP" main)
-    fetch_file "$TAP" "$head" "$FORMULA" >"$work/post.rb"
-    if grep -qF "url \"$URL\"" "$work/post.rb"; then
-        echo "$FORMULA already points at $TAG"
+    fetch_file "$TAP" "$head" "$FORMULA" >"$work/current.rb"
+    if cmp -s "$work/current.rb" "$work/post.rb"; then
+        echo "$FORMULA is already up to date for $TAG"
         exit 0
     fi
 
-    if [[ ! -f "$work/source.tar.gz" ]]; then
-        curl -fsSL --retry 5 --retry-delay 5 -o "$work/source.tar.gz" "$URL"
-    fi
-    SHA=$(shasum -a 256 "$work/source.tar.gz" | cut -d' ' -f1)
-
-    sed -E -i '' \
-        -e "s|^(  url )\".*\"$|\1\"$URL\"|" \
-        -e "s|^(  sha256 )\"[0-9a-f]{64}\"$|\1\"$SHA\"|" \
-        "$work/post.rb"
-    grep -qF "url \"$URL\"" "$work/post.rb" && grep -qF "sha256 \"$SHA\"" "$work/post.rb" || {
-        echo "Could not update the url/sha256 lines in $FORMULA" >&2
-        exit 1
-    }
-
-    diff -u <(fetch_file "$TAP" "$head" "$FORMULA") "$work/post.rb" || true
+    diff -u "$work/current.rb" "$work/post.rb" || true
     if [[ "$DRY_RUN" == 1 ]]; then
         commit_files "$TAP" main "$head" "post $VERSION" "$FORMULA=$work/post.rb"
         exit 0
