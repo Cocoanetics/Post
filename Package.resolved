@@ -1,5 +1,5 @@
 {
-  "originHash" : "3a3f3ad92287ca079b3999f2fb8b9ead9b14370a3bc6dca9f4c2e8b60f77b365",
+  "originHash" : "8ba7154631204303737afbe729a5855944fa7cc394b0327889bb45aa06bc869f",
   "pins" : [
     {
       "identity" : "jsonfoundation",
@@ -239,8 +239,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/Cocoanetics/SwiftCross",
       "state" : {
-        "revision" : "cc164b31ede7d2ee72af713b59c5d1f9be1556e0",
-        "version" : "1.2.0"
+        "revision" : "1f7ff5e939501186164daade59cfbbe8336b344e",
+        "version" : "1.2.1"
       }
     },
     {
@@ -256,8 +256,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/Cocoanetics/SwiftMCP",
       "state" : {
-        "revision" : "fcbe9f43a0e87a1cfcea5cb8edd0e38a48afbc2f",
-        "version" : "1.14.0"
+        "revision" : "2c83c544b5f66fa80dbfc26da74db60b0837db04",
+        "version" : "1.16.0"
       }
     },
     {
