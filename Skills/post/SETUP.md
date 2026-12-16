@@ -95,6 +95,8 @@ post daemon status
 post daemon stop
 ```
 
+`post daemon status` also shows the daemon's Unix socket (by default `~/.post/postd.sock`), over which the CLI talks to it. Set `socketPath` in `~/.post.json` to put it elsewhere.
+
 For debugging, run it in the foreground:
 
 ```bash

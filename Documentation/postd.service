@@ -28,6 +28,12 @@ StateDirectoryMode=0700
 Environment=POST_SECRETS_DIR=/var/lib/post
 UMask=0077
 
+# /run/post holds the daemon's Unix socket, over which the CLI talks to it. Set
+# "socketPath": "/run/post/postd.sock" in /var/lib/post/.post.json to use it. systemd
+# creates the folder at start and removes it at stop; the socket itself is mode 0600.
+RuntimeDirectory=post
+RuntimeDirectoryMode=0700
+
 # Optional: keep the store's key out of /var/lib/post as an encrypted systemd
 # credential (tied to this machine, or its TPM). Without this line the daemon creates
 # /var/lib/post/secret.key (mode 0600) on first use. See Linux.md before
