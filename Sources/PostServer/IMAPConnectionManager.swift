@@ -194,11 +194,21 @@ public actor IMAPConnectionManager {
 
         do {
             let result = try await task.value
+            guard pendingConnections[serverId] == task else {
+                // `dropConnections(for:)` ran while this attempt was connecting: the login
+                // changed, and cancelling a task doesn't stop a connect or login already under
+                // way. Don't cache a connection made with the old login, and don't touch a
+                // newer attempt; connect again with the login stored now.
+                try? await result.disconnect()
+                return try await connection(for: serverId)
+            }
             connections[serverId] = result
             pendingConnections.removeValue(forKey: serverId)
             return result
         } catch {
-            pendingConnections.removeValue(forKey: serverId)
+            if pendingConnections[serverId] == task {
+                pendingConnections.removeValue(forKey: serverId)
+            }
             try? await server.disconnect()
             throw error
         }
