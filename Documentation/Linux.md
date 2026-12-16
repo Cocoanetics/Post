@@ -1,7 +1,8 @@
 # Post on Linux
 
-Post runs on Linux as well as on macOS. The one real difference is where secrets live:
-API keys, IMAP/SMTP passwords and OAuth tokens.
+Post runs on Linux as well as on macOS. Two things differ: where secrets live (API keys,
+IMAP/SMTP passwords and OAuth tokens), and that there is no Bonjour. The CLI reaches the
+daemon over a Unix socket on both platforms; other MCP clients use `httpPort` on Linux.
 
 | | macOS | Linux |
 |---|---|---|
@@ -36,6 +37,19 @@ The store's folder holds:
 is gone or replaced, Post says so and stops; remove `secrets.enc` and store the API keys,
 passwords and OAuth authorizations again. Back up the key and the store together, but keep
 those backups as private as the store itself.
+
+## The daemon's socket
+
+The CLI talks to the daemon over a Unix-domain socket, mode `0600`: only the daemon's user and
+root can connect. The path, in this order: `socketPath` in `~/.post.json`; else
+`$XDG_RUNTIME_DIR/post/postd.sock` when `XDG_RUNTIME_DIR` is set (in a login session,
+`/run/user/<uid>/post/postd.sock`); else `~/.post/postd.sock`. The daemon creates the socket's
+folder with mode `0700` if needed, and `post daemon status` shows the path.
+
+Daemon and CLI must work out the same path, so run them as the same user with the same
+`~/.post.json`. A daemon started from a login shell uses `$XDG_RUNTIME_DIR`; a CLI run from cron
+or over a session without it falls back to `~/.post/postd.sock` and would not find it. If that
+happens, set `socketPath` in `~/.post.json` so both use one fixed path.
 
 ## How strong is this?
 
@@ -74,11 +88,22 @@ sudo install -m 0755 .build/release/post /usr/local/bin/
 sudo cp Documentation/postd.service /etc/systemd/system/postd.service
 sudo systemctl daemon-reload
 
-# 4. The config, as post's ~/.post.json
+# 4. The config, as post's ~/.post.json. socketPath puts the daemon's socket in
+#    /run/post, which systemd creates for the unit (RuntimeDirectory=post).
 sudo install -o post -g post -m 0600 /dev/stdin /var/lib/post/.post.json <<'EOF'
-{ "servers": { "work": { "idle": true } } }
+{ "servers": { "work": { "idle": true } }, "socketPath": "/run/post/postd.sock" }
 EOF
 ```
+
+The socket `/run/post/postd.sock` belongs to `post` with mode `0600`, in a folder only `post`
+can enter. So the CLI works as the `post` user (or root), which reads the same `.post.json`:
+
+```bash
+sudo -u post -H /usr/local/bin/post servers
+```
+
+Letting other users' CLIs in through a group is planned with
+[#71](https://github.com/Cocoanetics/Post/issues/71).
 
 Until the CLI talks to the daemon for secrets ([#71](https://github.com/Cocoanetics/Post/issues/71)),
 store them by running `post` as the `post` user with the same folder:

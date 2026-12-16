@@ -10,7 +10,12 @@ import PostServer
 import SwiftMCP
 
 extension PostProxy {
-    static func withClient<T>(quiet: Bool = false, _ operation: (PostProxy) async throws -> T) async throws -> T {
+    static func withClient<T>(
+        quiet: Bool = false,
+        socketPath: String? = nil,
+        bonjourAvailable: Bool = DaemonConnection.bonjourAvailable,
+        _ operation: (PostProxy) async throws -> T
+    ) async throws -> T {
         var stderrSaved: Int32 = -1
         var devNull: Int32 = -1
 
@@ -32,13 +37,12 @@ extension PostProxy {
             }
         }
 
-        let tcpConfig = MCPServerTcpConfig(instanceName: PostProxy.serverName)
-        let proxy = MCPServerProxy(config: .tcp(config: tcpConfig))
-        if let token = ProcessInfo.processInfo.resolvedPostAPIToken() {
-            await proxy.setAccessTokenMeta(token)
+        let token = ProcessInfo.processInfo.resolvedPostAPIToken()
+        let proxy = try await DaemonConnection.connect(socketPath: socketPath, bonjourAvailable: bonjourAvailable) { proxy in
+            if let token {
+                await proxy.setAccessTokenMeta(token)
+            }
         }
-
-        try await proxy.connect()
 
         if quiet {
             try? await proxy.setLogLevel(.error)

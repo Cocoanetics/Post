@@ -89,15 +89,33 @@ public struct PostConfiguration: Codable, Sendable {
 
   public let servers: [String: ServerConfiguration]
   public let httpPort: Int?
+  /// Where the daemon's Unix socket lives, if not in the default place (see `DaemonSocket`).
+  public let socketPath: String?
 
-  public init(servers: [String: ServerConfiguration], httpPort: Int?) {
+  public init(servers: [String: ServerConfiguration], httpPort: Int?, socketPath: String? = nil) {
     self.servers = servers
     self.httpPort = httpPort
+    self.socketPath = socketPath
   }
 
   private enum CodingKeys: String, CodingKey {
     case servers
     case httpPort
+    case socketPath
+  }
+
+  private struct SocketPathSetting: Decodable {
+    let socketPath: String?
+  }
+
+  /// The `socketPath` setting of the configuration file, if the file exists and sets it.
+  /// Reads nothing else, so it needs neither a configured account nor the secret store.
+  public static func socketPathSetting(in fileURL: URL = PostConfiguration.defaultFileURL) throws -> String? {
+    guard FileManager.default.fileExists(atPath: fileURL.path) else {
+      return nil
+    }
+    let data = try Data(contentsOf: fileURL)
+    return try JSONDecoder().decode(SocketPathSetting.self, from: data).socketPath
   }
 
   private struct LegacyIMAPServerConfiguration: Decodable {
@@ -107,6 +125,7 @@ public struct PostConfiguration: Codable, Sendable {
   public init(from decoder: Decoder) throws {
     let container = try decoder.container(keyedBy: CodingKeys.self)
     httpPort = try container.decodeIfPresent(Int.self, forKey: .httpPort)
+    socketPath = try container.decodeIfPresent(String.self, forKey: .socketPath)
 
     do {
       servers =
@@ -130,6 +149,7 @@ public struct PostConfiguration: Codable, Sendable {
   {
     var explicitServers: [String: ServerConfiguration] = [:]
     var httpPort: Int? = nil
+    var socketPath: String? = nil
 
     if FileManager.default.fileExists(atPath: fileURL.path) {
       let data = try Data(contentsOf: fileURL)
@@ -137,6 +157,7 @@ public struct PostConfiguration: Codable, Sendable {
       let config = try decoder.decode(PostConfiguration.self, from: data)
       explicitServers = config.servers
       httpPort = config.httpPort
+      socketPath = config.socketPath
     }
 
     var mergedServers = explicitServers
@@ -154,7 +175,7 @@ public struct PostConfiguration: Codable, Sendable {
       throw PostConfigurationError.noServersConfigured
     }
 
-    return PostConfiguration(servers: mergedServers, httpPort: httpPort)
+    return PostConfiguration(servers: mergedServers, httpPort: httpPort, socketPath: socketPath)
   }
 
   public func server(withID id: String) -> ServerConfiguration? {

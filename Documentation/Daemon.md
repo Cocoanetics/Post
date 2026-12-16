@@ -24,7 +24,7 @@ post daemon start
 post daemon start   # Start in background
 post daemon run     # Run in foreground (for debugging, Launch Agents or systemd)
 post daemon stop    # Stop the daemon (sends SIGTERM, waits for clean shutdown)
-post daemon status  # Check if the daemon is running
+post daemon status  # Check if the daemon is running, and show its socket
 post daemon reload  # Reload configuration without restart (sends SIGHUP)
 ```
 
@@ -86,7 +86,8 @@ Each key is a **server ID** — a short name you'll use with `--server` in the C
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `httpPort` | `Int` | — | Enable HTTP+SSE transport on this port (in addition to Bonjour) |
+| `httpPort` | `Int` | — | Enable HTTP+SSE transport on this port (in addition to the socket and Bonjour) |
+| `socketPath` | `String` | see [Unix socket](#unix-socket-always-on) | Where the daemon's Unix socket lives; an absolute path or one starting with `~/` |
 
 ## IMAP Connections
 
@@ -210,11 +211,25 @@ For testing, credentials can be specified directly in the config:
 
 ## Transports
 
-The daemon exposes its MCP server through two transports:
+The daemon exposes its MCP server through up to three transports. They all serve the same tools.
 
-### Bonjour + TCP (always on)
+### Unix socket (always on)
 
-The daemon advertises itself via Bonjour on the local network. The `post` CLI discovers it automatically — no port configuration needed.
+The `post` CLI talks to the daemon over a Unix-domain socket on the same machine, on macOS and on Linux. The socket file has mode `0600`, so only the user the daemon runs as (and root) can connect, and the daemon learns each caller's user ID from the kernel. The CLI tries the socket first; on macOS it falls back to Bonjour (below) only when no socket answers.
+
+The socket path, in this order:
+
+1. `socketPath` in `~/.post.json`, e.g. `"socketPath": "/run/post/postd.sock"` for a system service;
+2. on Linux, `$XDG_RUNTIME_DIR/post/postd.sock` when `XDG_RUNTIME_DIR` is set (a login session's `/run/user/<uid>`);
+3. `~/.post/postd.sock`.
+
+The daemon and the CLI work the path out the same way, so they agree as long as they run as the same user with the same `~/.post.json` and environment. The daemon creates the socket's folder with mode `0700` if it does not exist, replaces a socket left behind by a crashed daemon, and removes the socket when it stops. `post daemon status` shows the path. A socket path may be at most 103 bytes long on macOS and 107 on Linux; the daemon refuses to start with a longer one and says so. A changed `socketPath` takes effect when the daemon restarts, not on `reload`.
+
+API keys are checked on the socket as on every other transport.
+
+### Bonjour + TCP (macOS)
+
+On macOS the daemon also advertises itself via Bonjour on the local network, for other MCP clients and for a `post` CLI that finds no socket. Linux has no Bonjour transport; use the socket for the CLI and `httpPort` for other clients.
 
 ### HTTP + SSE (optional)
 
@@ -301,4 +316,5 @@ tail -f /tmp/postd.log
 |------|-------------|
 | `~/.post.json` | Configuration file |
 | `~/.post.pid` | PID file (created when daemon is running) |
+| `~/.post/postd.sock` | The daemon's Unix socket, unless `socketPath` or (on Linux) `$XDG_RUNTIME_DIR` puts it elsewhere (see [Unix socket](#unix-socket-always-on)) |
 | `~/.local/share/post/` | Linux only: encrypted secret store and its key (see [Post on Linux](Linux.md)) |

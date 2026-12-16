@@ -11,15 +11,13 @@ extension PostCLI {
         var token: String?
 
         func run() async throws {
-            let tcpConfig = MCPServerTcpConfig(instanceName: PostProxy.serverName)
-            let proxy = MCPServerProxy(config: .tcp(config: tcpConfig))
-            if let token = ProcessInfo.processInfo.resolvedPostAPIToken() {
-                await proxy.setAccessTokenMeta(token)
+            let token = ProcessInfo.processInfo.resolvedPostAPIToken()
+            let proxy = try await DaemonConnection.connect { proxy in
+                if let token {
+                    await proxy.setAccessTokenMeta(token)
+                }
+                await proxy.setLogNotificationHandler(IdleEventLogger())
             }
-
-            await proxy.setLogNotificationHandler(IdleEventLogger())
-
-            try await proxy.connect()
             try await proxy.setLogLevel(.debug)
 
             "Connected to postd. Watching IDLE events (Ctrl+C to stop)...\n".writeToStandardError()
