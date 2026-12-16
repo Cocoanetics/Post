@@ -132,10 +132,25 @@ extension PostDaemon {
                 )
             }
 
-            let tcpTransport = TCPBonjourTransport(server: server, instanceName: PostServer.Client.serverName)
-            transports.append(tcpTransport)
+            // The CLI's way in, on every platform (#77). Its path is resolved before anything
+            // listens, so a path that does not fit sun_path stops the daemon with a clear message.
+            let socketPath = try DaemonSocket.path(configuredPath: configuration.socketPath)
+            try DaemonSocket.prepareDirectory(forSocketAt: socketPath)
+            let socketTransport = UnixSocketTransport(server: server, path: socketPath)
+
+            // Other MCP clients: TCP with a Bonjour advertisement where Network.framework
+            // exists, and HTTP+SSE when `httpPort` is set. Both require an API key once one exists.
+            #if canImport(Network)
+            let tcpTransport: TCPBonjourTransport? = TCPBonjourTransport(server: server, instanceName: PostServer.Client.serverName)
+            #else
+            let tcpTransport: TCPBonjourTransport? = nil
+            #endif
 
             do {
+                try await socketTransport.start()
+                transports.append(socketTransport)
+                daemonLogger.info("MCP Unix socket listening on \(socketPath)")
+
                 if let httpPort = configuration.httpPort {
                     let httpTransport = HTTPSSETransport(server: server, port: httpPort)
                     try await httpTransport.start()
@@ -143,8 +158,11 @@ extension PostDaemon {
                     daemonLogger.info("MCP HTTP+SSE transport listening on http://\(ProcessInfo.processInfo.hostName):\(httpTransport.port)/sse")
                 }
 
-                try await tcpTransport.start()
-                daemonLogger.info("MCP Server \(server.serverName) (\(server.serverVersion)) started with TCP+Bonjour service '\(PostServer.Client.serverName)'.")
+                if let tcpTransport {
+                    try await tcpTransport.start()
+                    transports.append(tcpTransport)
+                    daemonLogger.info("MCP Server \(server.serverName) (\(server.serverVersion)) started with TCP+Bonjour service '\(PostServer.Client.serverName)'.")
+                }
 
                 try PIDFileManager.writeCurrentPID()
                 daemonLogger.info("PID written to \(PIDFileManager.pidURL.path)")
@@ -157,7 +175,26 @@ extension PostDaemon {
                 let signalHandler = SignalHandler(transports: transports, server: server)
                 await signalHandler.setup()
 
-                try await tcpTransport.run()
+                // Serve until a signal stops the transports or one of them fails for good;
+                // then stop the others too.
+                let served = transports
+                try await withThrowingTaskGroup(of: Void.self) { group in
+                    group.addTask { try await socketTransport.run() }
+                    if let tcpTransport {
+                        group.addTask { try await tcpTransport.run() }
+                    }
+                    defer { group.cancelAll() }
+                    let firstToEnd: Result<Void?, any Error>
+                    do {
+                        firstToEnd = .success(try await group.next())
+                    } catch {
+                        firstToEnd = .failure(error)
+                    }
+                    for transport in served {
+                        try? await transport.stop()
+                    }
+                    _ = try firstToEnd.get()
+                }
 
                 await server.shutdown()
                 try? PIDFileManager.removePIDFile()
@@ -263,6 +300,8 @@ extension PostDaemon {
             bootstrapDaemonLogging(level: .info)
             let logger = Logger(label: "com.cocoanetics.Post.postd")
 
+            defer { Self.reportSocket(logger: logger) }
+
             guard let pid = try PIDFileManager.readPID() else {
                 logger.info("postd is not running.")
                 return
@@ -272,6 +311,18 @@ extension PostDaemon {
                 logger.info("postd is running (PID \(pid)).")
             } else {
                 logger.warning("postd is not running (stale PID file for PID \(pid)).")
+            }
+        }
+
+        /// The socket the daemon listens on and the CLI connects to, and whether it is there.
+        private static func reportSocket(logger: Logger) {
+            do {
+                let path = try DaemonSocket.resolvedPath()
+                var info = stat()
+                let isSocket = lstat(path, &info) == 0 && (info.st_mode & S_IFMT) == S_IFSOCK
+                logger.info("Socket: \(path)\(isSocket ? "" : " (not present)")")
+            } catch {
+                logger.warning("Socket: \(error.localizedDescription)")
             }
         }
     }

@@ -177,6 +177,9 @@ public actor PostServer {
     private var scopesByToken: [String: Set<String>] = [:]
     private var apiKeyScopesPrimed = false
     private var apiKeyRequiredForMCP = false
+    /// The kernel-reported identity of the latest caller over the Unix socket, for
+    /// diagnostics (nil until one called, and for callers over any other transport).
+    internal private(set) var lastSocketCaller: PeerCredentials?
     internal let logger = Logger(label: "com.cocoanetics.Post.PostServer")
 
     internal var idleWatchTasks: [String: Task<Void, Never>] = [:]
@@ -1680,10 +1683,21 @@ public actor PostServer {
         return nil
     }
 
+    /// Notes who called over the Unix socket. Over the socket the kernel names the caller's
+    /// user, group and process; over every other transport there is nothing to note.
+    private func noteSocketCaller(_ session: Session) async {
+        guard let peer = await session.peerCredentials else {
+            return
+        }
+        lastSocketCaller = peer
+        logger.debug("Tool call over the Unix socket from \(peer)")
+    }
+
     internal func allowedServerIDsForCurrentSession() async throws -> Set<String>? {
         guard let session = Session.current else {
             return nil
         }
+        await noteSocketCaller(session)
 
         guard let accessToken = await Self.currentAccessToken(session: session) else {
             if apiKeyRequiredForMCP {
