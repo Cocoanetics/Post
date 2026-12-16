@@ -172,7 +172,7 @@ public actor PostServer {
     /// before the reload and one that starts after it still exclude each other.
     private var primaryLocks: [String: AsyncSerialLock] = [:]
     private var extraConnectionPools: [String: ConnectionSlotPool] = [:]
-    private let apiKeyStore = APIKeyStore()
+    private let apiKeyStore: APIKeyStore
     private var scopedServerIDsByToken: [String: Set<String>] = [:]
     private var scopesByToken: [String: Set<String>] = [:]
     private var apiKeyScopesPrimed = false
@@ -193,7 +193,13 @@ public actor PostServer {
     }
 
     public init(configuration: PostConfiguration) {
+        self.init(configuration: configuration, apiKeyStore: APIKeyStore())
+    }
+
+    /// Creates a server whose API keys come from `apiKeyStore` (tests pass one backed by memory).
+    internal init(configuration: PostConfiguration, apiKeyStore: APIKeyStore) {
         self.connectionManager = IMAPConnectionManager(configuration: configuration)
+        self.apiKeyStore = apiKeyStore
     }
 
     /// Preloads all API key scopes from the secret store into memory.
@@ -1658,13 +1664,28 @@ public actor PostServer {
         }
     }
 
+    /// The caller's API key, if it sent one.
+    ///
+    /// A legacy-era client sends it once in `initialize`, which stores it on the session.
+    /// A modern-era client (MCP 2026-07-28 and later) has no `initialize`: it sends the
+    /// token in every request's `_meta`, so `Session.accessToken` stays nil and the token
+    /// is read from the request context instead.
+    internal static func currentAccessToken(session: Session) async -> String? {
+        let candidates = [await session.accessToken, RequestContext.current?.meta?.accessToken]
+        for candidate in candidates {
+            if let token = candidate?.trimmingCharacters(in: .whitespacesAndNewlines), !token.isEmpty {
+                return token
+            }
+        }
+        return nil
+    }
+
     internal func allowedServerIDsForCurrentSession() async throws -> Set<String>? {
         guard let session = Session.current else {
             return nil
         }
 
-        guard let accessToken = await session.accessToken?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !accessToken.isEmpty else {
+        guard let accessToken = await Self.currentAccessToken(session: session) else {
             if apiKeyRequiredForMCP {
                 throw PostServerError.apiKeyRequired
             }
@@ -1694,8 +1715,7 @@ public actor PostServer {
             return  // No session = no API key required
         }
         
-        guard let accessToken = await session.accessToken?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !accessToken.isEmpty else {
+        guard let accessToken = await Self.currentAccessToken(session: session) else {
             if apiKeyRequiredForMCP {
                 throw PostServerError.apiKeyRequired
             }
