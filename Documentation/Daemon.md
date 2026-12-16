@@ -1,6 +1,6 @@
-# Post Daemon (`postd`) Setup & Usage
+# Post Daemon (`post daemon`) Setup & Usage
 
-The `postd` daemon is the heart of Post. It maintains persistent IMAP connections to your mail servers, serves as an MCP server for AI agents, and provides the backend for the `post` CLI.
+The Post daemon is the heart of Post. It maintains persistent IMAP connections to your mail servers, serves as an MCP server for AI agents, and provides the backend for the `post` CLI.
 
 ## Quick Start
 
@@ -15,18 +15,22 @@ post credential set --server mymail --host imap.example.com --port 993 --usernam
 echo '{ "servers": { "mymail": {} } }' > ~/.post.json
 
 # 4. Start the daemon
-postd start
+post daemon start
 ```
 
 ## Commands
 
 ```bash
-postd start              # Start in background (default)
-postd start --foreground # Run in foreground (for debugging or Launch Agents)
-postd stop               # Stop the daemon (sends SIGTERM, waits for clean shutdown)
-postd status             # Check if the daemon is running
-postd reload             # Reload configuration without restart (sends SIGHUP)
+post daemon start   # Start in background
+post daemon run     # Run in foreground (for debugging, Launch Agents or systemd)
+post daemon stop    # Stop the daemon (sends SIGTERM, waits for clean shutdown)
+post daemon status  # Check if the daemon is running
+post daemon reload  # Reload configuration without restart (sends SIGHUP)
 ```
+
+`post daemon start --foreground` is the same as `post daemon run`.
+
+`postd` is an alias: the same binary, started under that name (Homebrew installs it as a symlink to `post`), takes the daemon's commands directly — `postd start`, `postd stop`, `postd reload`, `postd status`, `postd run` — and a bare `postd` starts the daemon in the background, as before. Existing Launch Agents that run `postd start --foreground` keep working. In `ps` and Activity Monitor both the daemon and the CLI show as `post`; they differ by their arguments.
 
 The daemon writes its PID to `~/.post.pid` for lifecycle management.
 
@@ -229,7 +233,7 @@ The SSE endpoint is available at `http://<hostname>:<port>/sse`.
 
 ## Launch Agent
 
-To start `postd` automatically on login, create a Launch Agent:
+To start the daemon automatically on login, create a Launch Agent:
 
 ### Setup
 
@@ -249,9 +253,9 @@ To start `postd` automatically on login, create a Launch Agent:
     <string>com.cocoanetics.postd</string>
     <key>ProgramArguments</key>
     <array>
-        <string>/path/to/Post/.build/release/postd</string>
-        <string>start</string>
-        <string>--foreground</string>
+        <string>/path/to/Post/.build/release/post</string>
+        <string>daemon</string>
+        <string>run</string>
     </array>
     <key>RunAtLoad</key>
     <true/>
@@ -263,7 +267,7 @@ To start `postd` automatically on login, create a Launch Agent:
 </plist>
 ```
 
-> **Note:** Use `--foreground` with Launch Agents — launchd manages the process lifecycle, so the daemon should not background itself.
+> **Note:** Use `daemon run` with Launch Agents — launchd manages the process lifecycle, so the daemon should not background itself. A Launch Agent that runs `postd start --foreground` keeps working wherever `postd` is a symlink to `post`.
 
 3. Load the agent:
    ```bash
