@@ -1,0 +1,51 @@
+# Sample systemd unit: runs the Post daemon as the dedicated system user `post`.
+# See Documentation/Linux.md for the setup steps and what this protects against.
+#
+#   sudo useradd --system --home-dir /var/lib/post --shell /usr/sbin/nologin post
+#   sudo cp postd.service /etc/systemd/system/postd.service
+#   sudo systemctl daemon-reload && sudo systemctl enable --now postd
+
+[Unit]
+Description=Post mail daemon
+Documentation=https://github.com/Cocoanetics/Post/blob/main/Documentation/Linux.md
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=post
+Group=post
+ExecStart=/usr/local/bin/post daemon run
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=5
+
+# /var/lib/post holds the config (~/.post.json, as post's home), the PID file
+# and the encrypted secret store. Only `post` may enter it: the daemon refuses to use
+# a secret store folder, key or file that other users can read.
+StateDirectory=post
+StateDirectoryMode=0700
+Environment=POST_SECRETS_DIR=/var/lib/post
+UMask=0077
+
+# Optional: keep the store's key out of /var/lib/post as an encrypted systemd
+# credential (tied to this machine, or its TPM). Without this line the daemon creates
+# /var/lib/post/secret.key (mode 0600) on first use. See Linux.md before
+# switching an existing store over: it must be created with the same key.
+#LoadCredentialEncrypted=post-secret-key:/etc/credstore.encrypted/post-secret-key
+
+# Hardening. `command` hooks in ~/.post.json run as `post` under these rules too;
+# ProtectHome=yes hides /home, so keep hook scripts under /usr/local or /opt.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

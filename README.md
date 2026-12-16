@@ -61,7 +61,7 @@ The daemon holds all IMAP connections. Both the CLI and AI agents talk to the da
 ## Key Features
 
 ### 🔐 Secure Credential Storage
-Store credentials directly in config (simple) or in the macOS login Keychain (recommended) — credentials never leave your machine.
+Store credentials directly in config (simple) or in the secret store (recommended): the login Keychain on macOS, an encrypted file on Linux — credentials never leave your machine. See [Post on Linux](Documentation/Linux.md).
 
 ### 📝 Markdown Email Drafts
 Draft rich HTML emails from plain markdown files. Post handles the conversion and creates drafts in your mail client, ready to review and send.
@@ -106,7 +106,7 @@ CI builds on macOS with Swift 6.4 and on Linux with the pinned `swift:6.4.2-jamm
 # Build
 swift build
 
-# Add credentials to secure keychain
+# Add credentials to the secret store (Keychain on macOS)
 post credential set --server personal --host imap.gmail.com --port 993
 
 # Optional: a separate SMTP login for sending

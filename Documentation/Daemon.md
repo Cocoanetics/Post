@@ -49,7 +49,7 @@ The daemon reads `~/.post.json` on startup. The file defines which mail servers 
 }
 ```
 
-Each key is a **server ID** — a short name you'll use with `--server` in the CLI. Credentials are resolved from the Keychain (see [Credentials](#credentials)).
+Each key is a **server ID** — a short name you'll use with `--server` in the CLI. Credentials are resolved from the secret store (see [Credentials](#credentials)).
 
 ### Full Configuration
 
@@ -80,7 +80,7 @@ Each key is a **server ID** — a short name you'll use with `--server` in the C
 | `idle` | `Bool` | `false` | Enable IMAP IDLE for real-time notifications |
 | `idleMailbox` | `String` | `"INBOX"` | Mailbox to watch — can be any folder |
 | `command` | `String` | — | Command to run when changes are detected in the watched mailbox |
-| `credentials` | `Object` | — | Inline credentials (see below) — Keychain is preferred |
+| `credentials` | `Object` | — | Inline credentials (see below) — the secret store is preferred |
 
 ### Daemon Options
 
@@ -149,11 +149,11 @@ This is useful for:
 
 Credentials are resolved in this order:
 
-1. **macOS Keychain** (preferred) — stored in the login Keychain
+1. **The secret store** (preferred) — the login Keychain on macOS, an encrypted file on Linux (see [Post on Linux](Linux.md))
 2. **Inline credentials** in `~/.post.json`
 3. Error if neither is found
 
-### Keychain (recommended)
+### Secret store (recommended)
 
 ```bash
 # Store credentials
@@ -182,11 +182,11 @@ post credential delete --server work
 
 `--security tls|starttls` is stored with the credential. When omitted, the mode follows the port: IMAP 993 and SMTP 465 use implicit TLS, anything else uses STARTTLS.
 
-The password is prompted interactively (or pass `--password` for scripted setup). Credentials are stored in the login Keychain.
+The password is prompted interactively (or pass `--password` for scripted setup). Credentials are stored in the login Keychain on macOS and in the encrypted secret store on Linux.
 
 ### Inline credentials
 
-For non-Mac environments or testing, credentials can be specified directly in the config:
+For testing, credentials can be specified directly in the config:
 
 ```json
 {
@@ -206,7 +206,7 @@ For non-Mac environments or testing, credentials can be specified directly in th
 
 `security` is optional (`"tls"` or `"starttls"`) and is accepted in `credentials` and `smtp.credentials`; without it the mode follows the port.
 
-⚠️ Inline passwords are stored in plain text. Use Keychain credentials for production setups.
+⚠️ Inline passwords are stored in plain text. Use the secret store for production setups.
 
 ## Transports
 
@@ -230,6 +230,10 @@ Enable with `httpPort` in the config. Useful for:
 ```
 
 The SSE endpoint is available at `http://<hostname>:<port>/sse`.
+
+## Linux (systemd)
+
+On Linux, run the daemon as a dedicated `post` user with the sample unit [`postd.service`](postd.service). [Post on Linux](Linux.md) covers the setup, where secrets are kept and how well they are protected.
 
 ## Launch Agent
 
@@ -297,3 +301,4 @@ tail -f /tmp/postd.log
 |------|-------------|
 | `~/.post.json` | Configuration file |
 | `~/.post.pid` | PID file (created when daemon is running) |
+| `~/.local/share/post/` | Linux only: encrypted secret store and its key (see [Post on Linux](Linux.md)) |

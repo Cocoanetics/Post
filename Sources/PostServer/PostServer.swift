@@ -196,8 +196,9 @@ public actor PostServer {
         self.connectionManager = IMAPConnectionManager(configuration: configuration)
     }
 
-    /// Preloads all API key scopes from Keychain into memory.
-    /// This is useful at daemon startup to trigger a single keychain authorization prompt.
+    /// Preloads all API key scopes from the secret store into memory.
+    /// This is useful at daemon startup to trigger a single keychain authorization prompt,
+    /// and to refuse to start when the secret store cannot be read.
     /// - Returns: Number of API keys loaded
     public func primeAPIKeyScopes() throws -> Int {
         let records = try apiKeyStore.listKeys()

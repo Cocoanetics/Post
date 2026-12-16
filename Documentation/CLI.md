@@ -180,7 +180,7 @@ Template variables for `--exec`: `{uid}`, `{from}`, `{subject}`, `{date}`
 
 ### Credential Management
 
-Credentials are stored in a dedicated macOS Keychain (`~/.post.keychain-db`).
+Credentials are stored in the secret store: the login Keychain on macOS, an encrypted file on Linux (see [Post on Linux](Linux.md)).
 
 #### `post credential set` — Store credentials
 
@@ -192,7 +192,7 @@ post credential set --server work --host imap.company.com --port 993 --username 
 
 #### `post credential add-oauth` — Sign in with OAuth 2.0 (Gmail)
 
-Gmail and other providers are retiring password IMAP/SMTP access. Post authenticates with XOAUTH2 for both protocols and keeps the tokens in the login Keychain, refreshing the access token automatically shortly before it expires.
+Gmail and other providers are retiring password IMAP/SMTP access. Post authenticates with XOAUTH2 for both protocols and keeps the tokens in the secret store, refreshing the access token automatically shortly before it expires.
 
 Post ships no OAuth client, so you bring your own:
 

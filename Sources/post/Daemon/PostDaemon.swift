@@ -61,7 +61,7 @@ extension PostDaemon {
             let logURL = Self.daemonLogURL
             try? FileManager.default.createDirectory(at: logURL.deletingLastPathComponent(), withIntermediateDirectories: true)
             if !FileManager.default.fileExists(atPath: logURL.path) {
-                FileManager.default.createFile(atPath: logURL.path, contents: nil)
+                _ = FileManager.default.createFile(atPath: logURL.path, contents: nil)
             }
             let logHandle = try? FileHandle(forWritingTo: logURL)
             _ = try? logHandle?.seekToEnd()
@@ -119,9 +119,14 @@ extension PostDaemon {
                 daemonLogger.info("API key scopes authorized and loaded (\(keyCount) key(s)).")
             } catch {
                 daemonLogger.error("Failed to authorize API key scopes at startup: \(String(describing: error))")
+                #if canImport(Security)
+                let hint = "Authorize post for \"Post API Keys\" and start again."
+                #else
+                let hint = "Fix the secret store and start again."
+                #endif
                 throw ValidationError(
                     """
-                    Unable to access API key scopes in Keychain. Authorize post for "Post API Keys" and start again.
+                    Unable to access API key scopes in \(SecretStores.default.displayName). \(hint)
                     Underlying error: \(error.localizedDescription)
                     """
                 )

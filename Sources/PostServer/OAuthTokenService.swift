@@ -3,7 +3,7 @@ import Foundation
 import FoundationNetworking
 #endif
 
-/// Persistence for OAuth credentials; the Keychain in production, memory in tests.
+/// Persistence for OAuth credentials; `OAuthCredentialStore` (the secret store) in production, memory in tests.
 public protocol OAuthCredentialStoring: Sendable {
     func load(_ key: OAuthCredentialKey) throws -> OAuthCredentials?
     func save(_ credentials: OAuthCredentials, for key: OAuthCredentialKey) throws
@@ -51,7 +51,8 @@ private struct TokenPayload: Decodable {
     }
 }
 
-/// Used where there is no Keychain: every account then needs to be authorized again.
+/// Remembers nothing: every account would need to be authorized again. Not used by Post
+/// itself any more, now that every platform has a secret store.
 public struct UnavailableOAuthCredentialStore: OAuthCredentialStoring {
     public init() {}
     public func load(_ key: OAuthCredentialKey) throws -> OAuthCredentials? { nil }

@@ -20,7 +20,6 @@ extension PostCLI {
             var scopes: String?
 
             func run() throws {
-                #if canImport(Security)
                 let serverIDs = servers
                     .split(separator: ",")
                     .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -49,10 +48,6 @@ extension PostCLI {
                 print("API key: \(record.token)")
                 print("Allowed servers: \(record.allowedServerIDs.joined(separator: ", "))")
                 print("Scopes: \(record.effectiveScopes.sorted().joined(separator: ", "))")
-                #else
-                print("API key management is not available on this platform.")
-                throw ExitCode.failure
-                #endif
             }
         }
 
@@ -60,7 +55,6 @@ extension PostCLI {
             static let configuration = CommandConfiguration(abstract: "List stored API keys")
 
             func run() throws {
-                #if canImport(Security)
                 let store = APIKeyStore()
                 let keys = try store.listKeys()
 
@@ -75,10 +69,6 @@ extension PostCLI {
                     let scopes = key.effectiveScopes.sorted().joined(separator: ", ")
                     print("\(key.token)  \(iso)  servers:[\(servers)]  scopes:[\(scopes)]")
                 }
-                #else
-                print("API key management is not available on this platform.")
-                throw ExitCode.failure
-                #endif
             }
         }
 
@@ -89,14 +79,9 @@ extension PostCLI {
             var token: String
 
             func run() throws {
-                #if canImport(Security)
                 let store = APIKeyStore()
                 try store.delete(token: token)
                 print("API key deleted.")
-                #else
-                print("API key management is not available on this platform.")
-                throw ExitCode.failure
-                #endif
             }
         }
     }
