@@ -195,7 +195,13 @@ Expected result: Post rejects the request because the token is not authorized fo
 
 ## 8. Optional: Auto-start with LaunchAgent
 
-To have the daemon auto-start on login and restart if it crashes:
+With Homebrew, one command starts the daemon at login and restarts it if it crashes:
+
+```bash
+brew services start post
+```
+
+Otherwise, or to control the job yourself, use a Launch Agent of your own (not both):
 
 1. Create `~/Library/LaunchAgents/com.cocoanetics.postd.plist`:
 
