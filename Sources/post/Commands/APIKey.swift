@@ -3,23 +3,27 @@ import Foundation
 import PostServer
 
 extension PostCLI {
-    struct APIKey: ParsableCommand {
+    struct APIKey: AsyncParsableCommand {
         static let configuration = CommandConfiguration(
             commandName: "api-key",
-            abstract: "Manage scoped API keys for MCP access",
+            abstract: "Manage scoped API keys for MCP access (through the running daemon)",
+            discussion: """
+                The daemon keeps the keys; these commands ask it over its local socket, so the daemon \
+                must be running. A new key works and a deleted key stops working on the next request.
+                """,
             subcommands: [Create.self, List.self, Delete.self]
         )
 
-        struct Create: ParsableCommand {
+        struct Create: AsyncParsableCommand {
             static let configuration = CommandConfiguration(abstract: "Create an API key scoped to selected servers and protocols")
 
             @Option(name: .long, help: "Allowed server IDs (comma-separated)")
             var servers: String
-            
+
             @Option(name: .long, help: "Allowed scopes: imap, smtp (comma-separated). Default: imap")
             var scopes: String?
 
-            func run() throws {
+            func run() async throws {
                 let serverIDs = servers
                     .split(separator: ",")
                     .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -28,35 +32,37 @@ extension PostCLI {
                 guard !serverIDs.isEmpty else {
                     throw ValidationError("At least one server ID is required.")
                 }
-                
+
                 let scopeList: [String]?
                 if let scopesStr = scopes {
-                    scopeList = scopesStr
+                    let list = scopesStr
                         .split(separator: ",")
                         .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
-                        .filter { $0 == "imap" || $0 == "smtp" }
-                    
-                    guard let list = scopeList, !list.isEmpty else {
+                        .filter { !$0.isEmpty }
+                    guard !list.isEmpty, list.allSatisfy({ $0 == "imap" || $0 == "smtp" }) else {
                         throw ValidationError("Invalid scopes. Use 'imap', 'smtp', or both.")
                     }
+                    scopeList = list
                 } else {
-                    scopeList = nil  // Will default to ["imap"]
+                    scopeList = nil  // The daemon defaults to ["imap"]
                 }
 
-                let store = APIKeyStore()
-                let record = try store.createKey(allowedServerIDs: serverIDs, scopes: scopeList)
-                print("API key: \(record.token)")
-                print("Allowed servers: \(record.allowedServerIDs.joined(separator: ", "))")
-                print("Scopes: \(record.effectiveScopes.sorted().joined(separator: ", "))")
+                let key = try await PostProxy.withManagementClient { client in
+                    try await client.createAPIKey(servers: serverIDs, scopes: scopeList)
+                }
+                print("API key: \(key.token)")
+                print("Allowed servers: \(key.servers.joined(separator: ", "))")
+                print("Scopes: \(key.scopes.joined(separator: ", "))")
             }
         }
 
-        struct List: ParsableCommand {
+        struct List: AsyncParsableCommand {
             static let configuration = CommandConfiguration(abstract: "List stored API keys")
 
-            func run() throws {
-                let store = APIKeyStore()
-                let keys = try store.listKeys()
+            func run() async throws {
+                let keys = try await PostProxy.withManagementClient { client in
+                    try await client.listAPIKeys()
+                }
 
                 if keys.isEmpty {
                     print("No API keys stored.")
@@ -64,24 +70,24 @@ extension PostCLI {
                 }
 
                 for key in keys {
-                    let iso = ISO8601DateFormatter().string(from: key.createdAt)
-                    let servers = key.allowedServerIDs.joined(separator: ", ")
-                    let scopes = key.effectiveScopes.sorted().joined(separator: ", ")
-                    print("\(key.token)  \(iso)  servers:[\(servers)]  scopes:[\(scopes)]")
+                    let servers = key.servers.joined(separator: ", ")
+                    let scopes = key.scopes.joined(separator: ", ")
+                    print("\(key.token)  \(key.createdAt)  servers:[\(servers)]  scopes:[\(scopes)]")
                 }
             }
         }
 
-        struct Delete: ParsableCommand {
+        struct Delete: AsyncParsableCommand {
             static let configuration = CommandConfiguration(abstract: "Delete a stored API key")
 
             @Option(name: .long, help: "API key token (UUID)")
             var token: String
 
-            func run() throws {
-                let store = APIKeyStore()
-                try store.delete(token: token)
-                print("API key deleted.")
+            func run() async throws {
+                let message = try await PostProxy.withManagementClient { client in
+                    try await client.deleteAPIKey(token: token)
+                }
+                print(message)
             }
         }
     }

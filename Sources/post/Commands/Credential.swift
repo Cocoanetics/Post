@@ -4,62 +4,29 @@ import PostServer
 
 extension ConnectionSecurity: ExpressibleByArgument {}
 
-/// Which login a stored credential is for.
-enum CredentialProtocol: String, ExpressibleByArgument, CaseIterable {
-    case imap
-    case smtp
-
-    var defaultPort: Int {
-        switch self {
-        case .imap: return 993
-        case .smtp: return 465
-        }
-    }
-
-    var label: String { rawValue.uppercased() }
-
-    var credentialType: KeychainCredentialStore.CredentialType {
-        switch self {
-        case .imap: return .imap
-        case .smtp: return .smtp
-        }
-    }
-
-    /// Host, port, username and password already known from the config. SMTP prefers
-    /// `smtp.credentials`, then the IMAP host and username; an IMAP port is never used for SMTP.
-    static func fallbackCredentials(
-        for credentialProtocol: CredentialProtocol,
-        server: PostConfiguration.ServerConfiguration?,
-        keychainIMAP: (host: String, username: String)? = nil
-    ) -> (host: String?, port: Int?, username: String?, password: String?, security: ConnectionSecurity?) {
-        let imap = server?.credentials
-        switch credentialProtocol {
-        case .imap:
-            return (imap?.host, imap?.port, imap?.username, imap?.password, imap?.security)
-        case .smtp:
-            let smtp = server?.smtp?.credentials
-            return (smtp?.host ?? keychainIMAP?.host ?? imap?.host, smtp?.port,
-                    smtp?.username ?? keychainIMAP?.username ?? imap?.username, smtp?.password, smtp?.security)
-        }
-    }
-}
+extension CredentialProtocol: ExpressibleByArgument {}
 
 extension PostCLI {
     struct Credential: ParsableCommand {
         static let configuration = CommandConfiguration(
-            abstract: "Manage IMAP and SMTP credentials in the secret store (the Keychain on macOS)",
+            abstract: "Manage IMAP and SMTP credentials in the daemon's secret store (the Keychain on macOS)",
+            discussion: """
+                Only the daemon reads and writes the secret store; these commands ask it over its local \
+                socket, so the daemon must be running. A changed login is used from the next connection on.
+                """,
             subcommands: [Set.self, AddOAuth.self, Delete.self, List.self]
         )
 
-        struct Set: ParsableCommand {
+        struct Set: AsyncParsableCommand {
             static let configuration = CommandConfiguration(
                 commandName: "set",
-                abstract: "Store IMAP or SMTP credentials in the secret store",
+                abstract: "Store IMAP or SMTP credentials in the daemon's secret store",
                 discussion: """
                     --protocol selects which login this is (default imap). For smtp the default port is 465. \
                     Missing values fall back to the server's smtp.credentials in ~/.post.json, then to its \
-                    IMAP host and username. --security tls|starttls is stored with the credential; when \
-                    omitted, the mode follows the port (IMAP 993 / SMTP 465 use TLS, otherwise STARTTLS).
+                    stored IMAP host and username; the daemon works them out. --security tls|starttls is \
+                    stored with the credential; when omitted, the mode follows the port (IMAP 993 / SMTP 465 \
+                    use TLS, otherwise STARTTLS). Needs the running daemon.
                     """
             )
 
@@ -84,57 +51,40 @@ extension PostCLI {
             @Option(name: .long, help: "IMAP or SMTP password")
             var password: String?
 
-            func run() throws {
-                let config = try? PostConfiguration.load()
-                if let config, config.server(withID: server) == nil {
-                    throw PostConfigurationError.unknownServer(server)
-                }
+            func run() async throws {
+                let stored = try await PostProxy.withManagementClient { client in
+                    // Ask only for what the daemon does not know already.
+                    let known = try await client.credentialDefaults(server: server, credentialProtocol: credentialProtocol)
+                    let resolvedHost = try host.resolvedRequiredValue(fallback: known.host, prompt: "Host")
+                    let resolvedPort = try port.resolvedPort(
+                        fallback: known.port, prompt: "Port", defaultValue: known.defaultPort)
+                    let resolvedUsername = try username.resolvedRequiredValue(fallback: known.username, prompt: "Username")
 
-                // An IMAP login kept in the secret store is the first fallback for the SMTP host and username.
-                var keychainIMAP: (host: String, username: String)?
-                if credentialProtocol == .smtp {
-                    let keychain = KeychainCredentialStore()
-                    if let entry = try? keychain.fullCredentials(forLabel: server) {
-                        keychainIMAP = (entry.credential.host, entry.credential.username)
-                    } else if let entry = try? keychain.oauthCredentials(forLabel: server) {
-                        keychainIMAP = (entry.credential.host, entry.oauth.email)
+                    // nil lets the daemon use the password from ~/.post.json.
+                    var resolvedPassword: String?
+                    if let explicitPassword = password?.trimmingCharacters(in: .whitespacesAndNewlines), !explicitPassword.isEmpty {
+                        resolvedPassword = explicitPassword
+                    } else if !known.hasPassword {
+                        print("Password: ", terminator: "")
+                        let entered = String.readPassword()
+                        guard !entered.isEmpty else {
+                            print("Password cannot be empty.")
+                            throw ExitCode.failure
+                        }
+                        resolvedPassword = entered
                     }
+
+                    return try await client.setCredential(
+                        server: server,
+                        credentialProtocol: credentialProtocol,
+                        host: resolvedHost,
+                        port: resolvedPort,
+                        username: resolvedUsername,
+                        password: resolvedPassword,
+                        security: security?.rawValue
+                    )
                 }
-                let fallbackCredentials = CredentialProtocol.fallbackCredentials(
-                    for: credentialProtocol, server: config?.server(withID: server), keychainIMAP: keychainIMAP)
-                let resolvedHost = try host.resolvedRequiredValue(fallback: fallbackCredentials.host, prompt: "Host")
-
-                let resolvedPort = try port.resolvedPort(
-                    fallback: fallbackCredentials.port, prompt: "Port", defaultValue: credentialProtocol.defaultPort)
-
-                let resolvedUsername = try username.resolvedRequiredValue(fallback: fallbackCredentials.username, prompt: "Username")
-
-                let resolvedPassword: String
-                if let explicitPassword = password?.trimmingCharacters(in: .whitespacesAndNewlines), !explicitPassword.isEmpty {
-                    resolvedPassword = explicitPassword
-                } else if let fallbackPassword = fallbackCredentials.password, !fallbackPassword.isEmpty {
-                    resolvedPassword = fallbackPassword
-                } else {
-                    print("Password: ", terminator: "")
-                    resolvedPassword = String.readPassword()
-                }
-
-                guard !resolvedPassword.isEmpty else {
-                    print("Password cannot be empty.")
-                    throw ExitCode.failure
-                }
-
-                let store = KeychainCredentialStore()
-                try store.store(
-                    id: server,
-                    host: resolvedHost,
-                    port: resolvedPort,
-                    username: resolvedUsername,
-                    password: resolvedPassword,
-                    type: credentialProtocol.credentialType,
-                    security: security ?? fallbackCredentials.security
-                )
-                print("\(credentialProtocol.label) credential stored for server '\(server)' in \(store.displayName).")
+                print("\(credentialProtocol.label) credential stored for server '\(stored.server)' in \(stored.store).")
             }
         }
 
@@ -214,6 +164,13 @@ extension PostCLI {
                     smtpPort: smtpPort ?? google.smtpPort
                 )
 
+                // Only the daemon stores secrets: make sure it is there, and lets us manage
+                // credentials, before the browser opens. The authorization can take minutes, so
+                // the result is sent over a fresh connection afterwards.
+                _ = try await PostProxy.withManagementClient { client in
+                    try await client.listCredentials(credentialProtocol: .imap)
+                }
+
                 let resolvedClientID = try clientId.resolvedRequiredValue(fallback: nil, prompt: "OAuth client ID")
                 let secret = clientSecret?.trimmingCharacters(in: .whitespacesAndNewlines)
                 let credentials: OAuthCredentials
@@ -260,13 +217,27 @@ extension PostCLI {
                     #endif
                 }
 
-                let store = KeychainCredentialStore()
-                try store.storeOAuth(id: server, host: provider.imapHost, port: provider.imapPort, credentials: credentials)
-                print("OAuth credential stored for server '\(server)' in \(store.displayName).")
+                let stored = try await PostProxy.withManagementClient { client in
+                    try await client.storeOAuthCredential(
+                    server: server,
+                    host: provider.imapHost,
+                    port: provider.imapPort,
+                    email: credentials.email,
+                    clientID: credentials.clientID,
+                    clientSecret: credentials.clientSecret,
+                    accessToken: credentials.accessToken,
+                    refreshToken: credentials.refreshToken,
+                    expiresAt: credentials.expiresAt,
+                    tokenEndpoint: credentials.tokenEndpoint,
+                    smtpHost: credentials.smtpHost,
+                    smtpPort: credentials.smtpPort
+                    )
+                }
+                print("OAuth credential stored for server '\(stored.server)' in \(stored.store).")
             }
         }
 
-        struct Delete: ParsableCommand {
+        struct Delete: AsyncParsableCommand {
             static let configuration = CommandConfiguration(
                 commandName: "delete",
                 abstract: "Remove IMAP or SMTP credentials from the secret store"
@@ -278,14 +249,15 @@ extension PostCLI {
             @Option(name: .customLong("protocol"), help: "Which login to remove: imap or smtp [default: imap]")
             var credentialProtocol: CredentialProtocol = .imap
 
-            func run() throws {
-                let store = KeychainCredentialStore()
-                try store.delete(label: server, type: credentialProtocol.credentialType)
-                print("\(credentialProtocol.label) credential deleted.")
+            func run() async throws {
+                let message = try await PostProxy.withManagementClient { client in
+                    try await client.deleteCredential(server: server, credentialProtocol: credentialProtocol)
+                }
+                print(message)
             }
         }
 
-        struct List: ParsableCommand {
+        struct List: AsyncParsableCommand {
             static let configuration = CommandConfiguration(
                 commandName: "list",
                 abstract: "List stored IMAP and SMTP credentials"
@@ -294,29 +266,24 @@ extension PostCLI {
             @Option(name: .customLong("protocol"), help: "Only list this kind: imap or smtp [default: both]")
             var credentialProtocol: CredentialProtocol?
 
-            func run() throws {
-                let store = KeychainCredentialStore()
-                let protocols = credentialProtocol.map { [$0] } ?? CredentialProtocol.allCases
-                let credentials = try protocols
-                    .flatMap { try store.list(type: $0.credentialType) }
-                    .sorted {
-                        let order = $0.id.localizedCaseInsensitiveCompare($1.id)
-                        return order == .orderedSame ? $0.type.rawValue < $1.type.rawValue : order == .orderedAscending
-                    }
+            func run() async throws {
+                let credentials = try await PostProxy.withManagementClient { client in
+                    try await client.listCredentials(credentialProtocol: credentialProtocol)
+                }
 
                 if credentials.isEmpty {
                     print("No credentials stored.")
                     return
                 }
 
-                func protocolName(_ credential: KeychainCredentialStore.StoredCredential) -> String {
-                    credential.type == .smtp ? "smtp" : "imap"
+                func protocolName(_ credential: CredentialInfo) -> String {
+                    credential.credentialProtocol
                 }
-                func securityName(_ credential: KeychainCredentialStore.StoredCredential) -> String {
-                    credential.security?.rawValue ?? "auto"
+                func securityName(_ credential: CredentialInfo) -> String {
+                    credential.isOAuth ? "oauth" : (credential.security ?? "auto")
                 }
 
-                let idWidth = max("ID".count, credentials.map { $0.id.count }.max() ?? 0)
+                let idWidth = max("ID".count, credentials.map { $0.server.count }.max() ?? 0)
                 let protocolWidth = max("Protocol".count, credentials.map { protocolName($0).count }.max() ?? 0)
                 let userWidth = max("Username".count, credentials.map { $0.username.count }.max() ?? 0)
                 let securityWidth = max("Security".count, credentials.map { securityName($0).count }.max() ?? 0)
@@ -325,7 +292,7 @@ extension PostCLI {
                 print([idWidth, protocolWidth, userWidth, securityWidth, 4].map { String(repeating: "-", count: $0) }.joined(separator: "  "))
 
                 for cred in credentials {
-                    print("\(cred.id.padded(to: idWidth))  \(protocolName(cred).padded(to: protocolWidth))  \(cred.username.padded(to: userWidth))  \(securityName(cred).padded(to: securityWidth))  \(cred.host):\(cred.port)")
+                    print("\(cred.server.padded(to: idWidth))  \(protocolName(cred).padded(to: protocolWidth))  \(cred.username.padded(to: userWidth))  \(securityName(cred).padded(to: securityWidth))  \(cred.host):\(cred.port)")
                 }
             }
         }

@@ -8,7 +8,7 @@ final class ConnectionManagerSwitchTests: XCTestCase {
     private let configuration = PostConfiguration(servers: ["mail": .init()], httpPort: nil)
 
     func testLockAndLeasesSurviveAManagerSwitch() async {
-        let server = PostServer(configuration: configuration)
+        let server = PostServer(configuration: configuration, secretStore: InMemorySecretStore())
         let lock = await server.primaryLock(for: "mail")
         let pool = await server.extraConnectionPool(for: "mail")
 
@@ -21,7 +21,7 @@ final class ConnectionManagerSwitchTests: XCTestCase {
     }
 
     func testHolderFromBeforeASwitchStillExcludesLaterCallers() async {
-        let server = PostServer(configuration: configuration)
+        let server = PostServer(configuration: configuration, secretStore: InMemorySecretStore())
         let lock = await server.primaryLock(for: "mail")
         await lock.lock()
 

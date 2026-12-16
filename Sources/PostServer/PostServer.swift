@@ -172,7 +172,14 @@ public actor PostServer {
     /// before the reload and one that starts after it still exclude each other.
     private var primaryLocks: [String: AsyncSerialLock] = [:]
     private var extraConnectionPools: [String: ConnectionSlotPool] = [:]
-    private let apiKeyStore: APIKeyStore
+    internal let apiKeyStore: APIKeyStore
+    /// The logins, kept in the same secret store as the API keys. Only the daemon reads or
+    /// writes it; the CLI manages it through the management tools.
+    internal let credentialStore: CredentialStore
+    /// `~/.post.json`, reread when a login changes and on reload.
+    internal let configurationFile: URL
+    /// Who may call the management tools over the Unix socket.
+    internal let managementAccess: ManagementAccessPolicy
     private var scopedServerIDsByToken: [String: Set<String>] = [:]
     private var scopesByToken: [String: Set<String>] = [:]
     private var apiKeyScopesPrimed = false
@@ -195,14 +202,40 @@ public actor PostServer {
         }
     }
 
-    public init(configuration: PostConfiguration) {
-        self.init(configuration: configuration, apiKeyStore: APIKeyStore())
+    /// Creates the server.
+    ///
+    /// - Parameters:
+    ///   - configuration: The servers and settings to start with.
+    ///   - secretStore: Where API keys and logins live; the platform's store by default
+    ///     (tests pass `InMemorySecretStore`).
+    ///   - configurationFile: The configuration file, reread after a login changes.
+    ///   - managementAccess: Who may manage API keys and credentials over the socket.
+    public init(
+        configuration: PostConfiguration,
+        secretStore: any SecretStore = SecretStores.default,
+        configurationFile: URL = PostConfiguration.defaultFileURL,
+        managementAccess: ManagementAccessPolicy = ManagementAccessPolicy()
+    ) {
+        let credentialStore = CredentialStore(store: secretStore)
+        self.connectionManager = IMAPConnectionManager(configuration: configuration, credentialStore: credentialStore)
+        self.apiKeyStore = APIKeyStore(store: secretStore)
+        self.credentialStore = credentialStore
+        self.configurationFile = configurationFile
+        self.managementAccess = managementAccess
     }
 
-    /// Creates a server whose API keys come from `apiKeyStore` (tests pass one backed by memory).
-    internal init(configuration: PostConfiguration, apiKeyStore: APIKeyStore) {
-        self.connectionManager = IMAPConnectionManager(configuration: configuration)
-        self.apiKeyStore = apiKeyStore
+    /// Where the secrets live, for messages such as "stored in the login keychain".
+    public nonisolated var secretStoreDisplayName: String { credentialStore.displayName }
+
+    /// The daemon's configuration: `~/.post.json` merged with the logins of the secret
+    /// store. Without any configured server it is empty rather than an error, so a fresh
+    /// install can start the daemon and then store its first login through it.
+    public static func loadDaemonConfiguration(
+        from fileURL: URL = PostConfiguration.defaultFileURL,
+        secretStore: any SecretStore = SecretStores.default
+    ) throws -> PostConfiguration {
+        try PostConfiguration.load(
+            from: fileURL, credentialStore: CredentialStore(store: secretStore), allowingNoServers: true)
     }
 
     /// Preloads all API key scopes from the secret store into memory.
@@ -240,7 +273,8 @@ public actor PostServer {
         logger.info("Reloading configuration...")
 
         do {
-            let newConfig = try PostConfiguration.load()
+            let newConfig = try PostConfiguration.load(
+                from: configurationFile, credentialStore: credentialStore, allowingNoServers: true)
 
             // Stop all IDLE watches
             stopIdleWatches()
@@ -267,7 +301,7 @@ public actor PostServer {
     /// `configuration`. The per-account locks and extra-connection leases are kept.
     internal func replaceConnectionManager(configuration: PostConfiguration) async {
         await connectionManager.shutdown()
-        connectionManager = IMAPConnectionManager(configuration: configuration)
+        connectionManager = IMAPConnectionManager(configuration: configuration, credentialStore: credentialStore)
     }
 
     /// The lock that keeps "select a mailbox, then run commands in it" together on the
@@ -290,6 +324,133 @@ public actor PostServer {
         let pool = ConnectionSlotPool(size: IMAPConnectionManager.extraConnectionsPerServer)
         extraConnectionPools[serverId] = pool
         return pool
+    }
+
+    // MARK: - Management (API keys and credentials)
+    //
+    // Accepted only over the daemon's Unix socket, from the daemon's own user, root or the
+    // configured adminGroup (see ManagementAccessPolicy); never over TCP or HTTP, whatever
+    // API key is sent. The implementations are in PostServer+Management.swift.
+
+    /// Creates a scoped API key and returns it; the token is shown only here. The key works on the
+    /// very next request. Management tool: only for local callers over the daemon's Unix socket.
+    /// - Parameter servers: Server IDs the key may use
+    /// - Parameter scopes: What the key may do: imap, smtp (default: imap)
+    @MCPTool
+    public func createAPIKey(servers: [String], scopes: [String]? = nil) async throws -> APIKeyInfo {
+        try await assertManagementAllowed()
+        return try createAPIKeyNow(servers: servers, scopes: scopes)
+    }
+
+    /// Lists the scoped API keys, newest first. Management tool: only for local callers over the
+    /// daemon's Unix socket.
+    @MCPTool
+    public func listAPIKeys() async throws -> [APIKeyInfo] {
+        try await assertManagementAllowed()
+        return try apiKeyStore.listKeys().map(APIKeyInfo.init)
+    }
+
+    /// Deletes a scoped API key; it is refused from the very next request on. Management tool: only
+    /// for local callers over the daemon's Unix socket.
+    /// - Parameter token: The API key (UUID)
+    @MCPTool
+    public func deleteAPIKey(token: String) async throws -> String {
+        try await assertManagementAllowed()
+        return try deleteAPIKeyNow(token: token)
+    }
+
+    /// What is already known for a server's IMAP or SMTP login (host, port, username, security, and
+    /// whether ~/.post.json has a password), so a client asks only for the rest. Returns no secret.
+    /// Management tool: only for local callers over the daemon's Unix socket.
+    /// - Parameter server: Server ID
+    /// - Parameter credentialProtocol: Which login: imap or smtp
+    @MCPTool
+    public func credentialDefaults(server: String, credentialProtocol: CredentialProtocol = .imap) async throws -> CredentialDefaults {
+        try await assertManagementAllowed()
+        return try credentialDefaultsNow(server: server, credentialProtocol: credentialProtocol)
+    }
+
+    /// Stores a server's IMAP or SMTP password login in the daemon's secret store, replacing the
+    /// previous one; the next connection uses it. Missing values come from ~/.post.json and, for
+    /// SMTP, the stored IMAP login. Management tool: only for local callers over the daemon's Unix socket.
+    /// - Parameter server: Server ID
+    /// - Parameter credentialProtocol: Which login: imap or smtp
+    /// - Parameter host: IMAP or SMTP host
+    /// - Parameter port: Port (default 993 for imap, 465 for smtp)
+    /// - Parameter username: Login name
+    /// - Parameter password: Password; may be omitted when ~/.post.json has one
+    /// - Parameter security: tls or starttls (default: from the port)
+    @MCPTool
+    public func setCredential(
+        server: String,
+        credentialProtocol: CredentialProtocol = .imap,
+        host: String? = nil,
+        port: Int? = nil,
+        username: String? = nil,
+        password: String? = nil,
+        security: String? = nil
+    ) async throws -> CredentialInfo {
+        try await assertManagementAllowed()
+        return try await setCredentialNow(
+            server: server, credentialProtocol: credentialProtocol, host: host, port: port,
+            username: username, password: password, security: security)
+    }
+
+    /// Stores an OAuth 2.0 (XOAUTH2) authorization as a server's IMAP login, replacing the previous
+    /// login; the next connection uses it. The client runs the browser flow and sends only the
+    /// result. Management tool: only for local callers over the daemon's Unix socket.
+    /// - Parameter server: Server ID
+    /// - Parameter host: IMAP host
+    /// - Parameter port: IMAP port
+    /// - Parameter email: Mailbox address, the XOAUTH2 user
+    /// - Parameter clientID: OAuth client ID
+    /// - Parameter clientSecret: OAuth client secret, if the provider requires one
+    /// - Parameter accessToken: Current access token
+    /// - Parameter refreshToken: Refresh token
+    /// - Parameter expiresAt: When the access token expires
+    /// - Parameter tokenEndpoint: The provider's token endpoint (https)
+    /// - Parameter smtpHost: SMTP host used for sending with this authorization
+    /// - Parameter smtpPort: SMTP port used for sending with this authorization
+    @MCPTool
+    public func storeOAuthCredential(
+        server: String,
+        host: String,
+        port: Int,
+        email: String,
+        clientID: String,
+        clientSecret: String? = nil,
+        accessToken: String? = nil,
+        refreshToken: String? = nil,
+        expiresAt: Date? = nil,
+        tokenEndpoint: URL,
+        smtpHost: String? = nil,
+        smtpPort: Int? = nil
+    ) async throws -> CredentialInfo {
+        try await assertManagementAllowed()
+        let credentials = OAuthCredentials(
+            email: email, clientID: clientID, clientSecret: clientSecret, accessToken: accessToken,
+            refreshToken: refreshToken, expiresAt: expiresAt, tokenEndpoint: tokenEndpoint,
+            smtpHost: smtpHost, smtpPort: smtpPort)
+        return try await storeOAuthCredentialNow(server: server, host: host, port: port, credentials: credentials)
+    }
+
+    /// Deletes a server's stored IMAP or SMTP login; open connections of the server are closed.
+    /// Management tool: only for local callers over the daemon's Unix socket.
+    /// - Parameter server: Server ID
+    /// - Parameter credentialProtocol: Which login: imap or smtp
+    @MCPTool
+    public func deleteCredential(server: String, credentialProtocol: CredentialProtocol = .imap) async throws -> String {
+        try await assertManagementAllowed()
+        return try await deleteCredentialNow(server: server, credentialProtocol: credentialProtocol)
+    }
+
+    /// Lists the stored IMAP and SMTP logins without passwords or tokens. Management tool: only for
+    /// local callers over the daemon's Unix socket.
+    /// - Parameter credentialProtocol: Only this kind: imap or smtp (default: both)
+    @MCPTool
+    public func listCredentials(credentialProtocol: CredentialProtocol? = nil) async throws -> [CredentialInfo] {
+        try await assertManagementAllowed()
+        return try listCredentialsNow(credentialProtocol: credentialProtocol)
     }
 
     /// Lists all configured IMAP servers with their connection details

@@ -36,16 +36,16 @@ cp -R /tmp/Post/Skills/post ~/Developer/Skills/post
 
 ## Quick Start
 
-1. **Store credentials:**
-   ```bash
-   post credential set --server work --host imap.example.com --port 993 --username you@example.com
-   ```
-
-2. **Start daemon:**
+1. **Start daemon** (only the daemon keeps secrets, so it runs first):
    ```bash
    post daemon start
    ```
    (`postd start` does the same: `postd` is an alias for `post daemon`.)
+
+2. **Store credentials through the daemon:**
+   ```bash
+   post credential set --server work --host imap.example.com --port 993 --username you@example.com
+   ```
 
 3. **Create scoped API key:**
    ```bash

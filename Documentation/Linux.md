@@ -21,7 +21,7 @@ The store's folder holds:
 |---|---|---|
 | `secrets.enc` | `0600` | every secret, encrypted with AES-256-GCM (swift-crypto) |
 | `secret.key` | `0600` | the 32-byte key as base64; created on first use |
-| `secrets.lock` | `0600` | lock file, so the CLI and the daemon don't lose each other's writes |
+| `secrets.lock` | `0600` | lock file, so concurrent writes don't lose each other's changes |
 
 - Every write goes to a temporary file in the same folder, which then replaces
   `secrets.enc` in one `rename`. A crash leaves the old store or the new one, never half of one.
@@ -44,7 +44,15 @@ The CLI talks to the daemon over a Unix-domain socket, mode `0600`: only the dae
 root can connect. The path, in this order: `socketPath` in `~/.post.json`; else
 `$XDG_RUNTIME_DIR/post/postd.sock` when `XDG_RUNTIME_DIR` is set (in a login session,
 `/run/user/<uid>/post/postd.sock`); else `~/.post/postd.sock`. The daemon creates the socket's
-folder with mode `0700` if needed, and `post daemon status` shows the path.
+folder with mode `0700` if needed, and `post daemon status` shows the path. It refuses to start
+if that folder is writable by group or others (a sticky bit doesn't excuse it, so never `/tmp`)
+or belongs to another user than the daemon's or root.
+
+Only the daemon reads and writes the secret store. `post credential …` and `post api-key …`
+send their requests over the socket, and the daemon accepts them only there, only from its own
+user, root or the configured `adminGroup`; never over HTTP, whatever API key is sent. The CLI
+first checks that the socket belongs to the current user or root. See
+[Managing API keys and credentials](Daemon.md#managing-api-keys-and-credentials) for the trust model.
 
 Daemon and CLI must work out the same path, so run them as the same user with the same
 `~/.post.json`. A daemon started from a login shell uses `$XDG_RUNTIME_DIR`; a CLI run from cron
@@ -102,27 +110,44 @@ can enter. So the CLI works as the `post` user (or root), which reads the same `
 sudo -u post -H /usr/local/bin/post servers
 ```
 
-Letting other users' CLIs in through a group is planned with
-[#71](https://github.com/Cocoanetics/Post/issues/71).
-
-Until the CLI talks to the daemon for secrets ([#71](https://github.com/Cocoanetics/Post/issues/71)),
-store them by running `post` as the `post` user with the same folder:
-
-```bash
-sudo -u post -H env POST_SECRETS_DIR=/var/lib/post /usr/local/bin/post credential set --server work \
-  --host imap.example.com --username you@example.com
-sudo -u post -H env POST_SECRETS_DIR=/var/lib/post /usr/local/bin/post api-key create --servers work
-```
-
-Then start the daemon and follow its log:
+Start the daemon and follow its log. It starts without any stored login:
 
 ```bash
 sudo systemctl enable --now postd
 journalctl -u postd -f
 ```
 
-After adding or removing API keys or credentials, `sudo systemctl reload postd` makes the
-daemon read them again.
+Then store logins and API keys through the daemon, as the `post` user. The CLI only talks to the
+daemon over the socket; it never opens `/var/lib/post` itself:
+
+```bash
+sudo -u post -H /usr/local/bin/post credential set --server work \
+  --host imap.example.com --username you@example.com
+sudo -u post -H /usr/local/bin/post api-key create --servers work
+```
+
+Both take effect at once: no reload needed.
+
+### Letting an admin group manage keys and credentials
+
+`adminGroup` lets members of a group manage keys and credentials over the socket. Put it in
+`/var/lib/post/.post.json`, and let the group reach the socket's folder without writing to it:
+
+```json
+{ "servers": { "work": {} }, "socketPath": "/run/post/postd.sock", "adminGroup": "postadmin" }
+```
+
+```ini
+# in postd.service
+Group=postadmin
+RuntimeDirectoryMode=0750
+```
+
+The daemon then creates the socket with mode `0660` and group `postadmin`. The kernel reports a
+caller's effective group only, so a member runs the CLI with that group as effective group
+(`sg postadmin -c 'post api-key list'`), with `socketPath` in their own `~/.post.json`. The CLI
+accepts only a socket that belongs to the current user or root, so with a daemon running as
+`post` a member's CLI refuses the socket; `sudo -u post -H post …` keeps working.
 
 ### Keeping the key in a systemd credential
 
@@ -135,15 +160,9 @@ sudo install -d -m 0700 /etc/credstore.encrypted
 head -c 32 /dev/urandom | sudo systemd-creds encrypt --name=post-secret-key - /etc/credstore.encrypted/post-secret-key
 ```
 
-Uncomment the `LoadCredentialEncrypted=` line in the unit, run `sudo systemctl daemon-reload`,
-and run the CLI with the same credential:
-
-```bash
-sudo systemd-run --pty --wait --collect --quiet \
-  -p User=post -p StateDirectory=post -p Environment=POST_SECRETS_DIR=/var/lib/post \
-  -p LoadCredentialEncrypted=post-secret-key:/etc/credstore.encrypted/post-secret-key \
-  /usr/local/bin/post credential set --server work --host imap.example.com --username you@example.com
-```
+Uncomment the `LoadCredentialEncrypted=` line in the unit and run `sudo systemctl daemon-reload`.
+Only the daemon opens the store, so only the daemon needs the credential: store secrets through
+it as above.
 
 To move an existing store to a credential: write the current key into it
 (`sudo cat /var/lib/post/secret.key | sudo systemd-creds encrypt --name=post-secret-key - /etc/credstore.encrypted/post-secret-key`),
@@ -151,9 +170,9 @@ enable the line, restart the daemon, then delete `/var/lib/post/secret.key`.
 
 ## Running as yourself
 
-Without a service user, `post daemon start` and the other `post` commands share `~/.local/share/post` (or
-`$XDG_DATA_HOME/post`). Set `POST_SECRETS_DIR` to put the store elsewhere; set it the same for
-the daemon and the CLI.
+Without a service user, `post daemon start` keeps the store in `~/.local/share/post` (or
+`$XDG_DATA_HOME/post`). Set `POST_SECRETS_DIR` for the daemon to put the store elsewhere; the CLI
+never opens the store, it asks the daemon.
 
 ## OAuth on Linux
 

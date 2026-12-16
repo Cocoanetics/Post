@@ -91,17 +91,34 @@ public struct PostConfiguration: Codable, Sendable {
   public let httpPort: Int?
   /// Where the daemon's Unix socket lives, if not in the default place (see `DaemonSocket`).
   public let socketPath: String?
+  /// A group, by name or numeric ID, whose members may manage API keys and credentials
+  /// over the daemon's socket next to the daemon's own user and root. When set, the
+  /// socket is created `0660` with this group. In `~/.post.json` a string or a number.
+  public let adminGroup: String?
 
-  public init(servers: [String: ServerConfiguration], httpPort: Int?, socketPath: String? = nil) {
+  public init(
+    servers: [String: ServerConfiguration], httpPort: Int?, socketPath: String? = nil,
+    adminGroup: String? = nil
+  ) {
     self.servers = servers
     self.httpPort = httpPort
     self.socketPath = socketPath
+    self.adminGroup = adminGroup
   }
 
   private enum CodingKeys: String, CodingKey {
     case servers
     case httpPort
     case socketPath
+    case adminGroup
+  }
+
+  public func encode(to encoder: Encoder) throws {
+    var container = encoder.container(keyedBy: CodingKeys.self)
+    try container.encode(servers, forKey: .servers)
+    try container.encodeIfPresent(httpPort, forKey: .httpPort)
+    try container.encodeIfPresent(socketPath, forKey: .socketPath)
+    try container.encodeIfPresent(adminGroup, forKey: .adminGroup)
   }
 
   private struct SocketPathSetting: Decodable {
@@ -126,6 +143,11 @@ public struct PostConfiguration: Codable, Sendable {
     let container = try decoder.container(keyedBy: CodingKeys.self)
     httpPort = try container.decodeIfPresent(Int.self, forKey: .httpPort)
     socketPath = try container.decodeIfPresent(String.self, forKey: .socketPath)
+    if let number = try? container.decodeIfPresent(Int.self, forKey: .adminGroup) {
+      adminGroup = String(number)
+    } else {
+      adminGroup = try container.decodeIfPresent(String.self, forKey: .adminGroup)
+    }
 
     do {
       servers =
@@ -144,25 +166,34 @@ public struct PostConfiguration: Codable, Sendable {
     FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".post.json")
   }
 
-  public static func load(from fileURL: URL = PostConfiguration.defaultFileURL) throws
-    -> PostConfiguration
+  /// The configuration file alone, without the logins of the secret store; nil if there is no file.
+  public static func loadFile(from fileURL: URL = PostConfiguration.defaultFileURL) throws
+    -> PostConfiguration?
   {
-    var explicitServers: [String: ServerConfiguration] = [:]
-    var httpPort: Int? = nil
-    var socketPath: String? = nil
-
-    if FileManager.default.fileExists(atPath: fileURL.path) {
-      let data = try Data(contentsOf: fileURL)
-      let decoder = JSONDecoder()
-      let config = try decoder.decode(PostConfiguration.self, from: data)
-      explicitServers = config.servers
-      httpPort = config.httpPort
-      socketPath = config.socketPath
+    guard FileManager.default.fileExists(atPath: fileURL.path) else {
+      return nil
     }
+    let data = try Data(contentsOf: fileURL)
+    return try JSONDecoder().decode(PostConfiguration.self, from: data)
+  }
 
-    var mergedServers = explicitServers
+  /// The configuration file merged with the secret store: every server with a stored IMAP
+  /// login is configured, with default settings unless the file lists it.
+  ///
+  /// - Parameters:
+  ///   - credentialStore: Where the logins are kept.
+  ///   - allowingNoServers: Return an empty configuration instead of throwing
+  ///     `noServersConfigured`. The daemon starts without servers, so the first login
+  ///     can be stored through it.
+  public static func load(
+    from fileURL: URL = PostConfiguration.defaultFileURL,
+    credentialStore: CredentialStore = CredentialStore(),
+    allowingNoServers: Bool = false
+  ) throws -> PostConfiguration {
+    let file = try loadFile(from: fileURL)
+    var mergedServers = file?.servers ?? [:]
 
-    if let storedItems = try? CredentialStore().list() {
+    if let storedItems = try? credentialStore.list() {
       for item in storedItems {
         if mergedServers[item.id] == nil {
           // Auto-generate server entry with default settings
@@ -171,11 +202,18 @@ public struct PostConfiguration: Codable, Sendable {
       }
     }
 
-    guard !mergedServers.isEmpty else {
+    guard allowingNoServers || !mergedServers.isEmpty else {
       throw PostConfigurationError.noServersConfigured
     }
 
-    return PostConfiguration(servers: mergedServers, httpPort: httpPort, socketPath: socketPath)
+    return PostConfiguration(
+      servers: mergedServers, httpPort: file?.httpPort, socketPath: file?.socketPath,
+      adminGroup: file?.adminGroup)
+  }
+
+  /// A copy with `servers` replaced and every other setting kept.
+  public func replacingServers(_ servers: [String: ServerConfiguration]) -> PostConfiguration {
+    PostConfiguration(servers: servers, httpPort: httpPort, socketPath: socketPath, adminGroup: adminGroup)
   }
 
   public func server(withID id: String) -> ServerConfiguration? {

@@ -1,3 +1,8 @@
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 import Foundation
 import XCTest
 @testable import PostServer
@@ -148,4 +153,97 @@ final class DaemonSocketTests: XCTestCase {
         XCTAssertEqual(configuration.socketPath, "~/p.sock")
         XCTAssertEqual(configuration.httpPort, 8080)
     }
+
+    // MARK: - Hardening (#71)
+
+    private func makeFolder(mode: mode_t) throws -> String {
+        let path = NSTemporaryDirectory() + "post-sockdir-\(UUID().uuidString)"
+        try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: false)
+        XCTAssertEqual(chmod(path, mode), 0)
+        addTeardownBlock { try? FileManager.default.removeItem(atPath: path) }
+        return path
+    }
+
+    func testOwnerOnlyAndReadableFoldersPass() throws {
+        for mode: mode_t in [0o700, 0o750, 0o755] {
+            let folder = try makeFolder(mode: mode)
+            XCTAssertNoThrow(try DaemonSocket.validateDirectory(forSocketAt: folder + "/postd.sock"), "mode \(String(mode, radix: 8))")
+        }
+    }
+
+    func testFolderWritableByGroupOrOthersIsRefused() throws {
+        for mode: mode_t in [0o770, 0o702, 0o777, 0o1777, 0o1770] {
+            let folder = try makeFolder(mode: mode)
+            XCTAssertThrowsError(try DaemonSocket.validateDirectory(forSocketAt: folder + "/postd.sock"), "mode \(String(mode, radix: 8))") { error in
+                XCTAssertEqual(error as? DaemonSocketError, .directoryWritableByOthers(path: folder, mode: UInt32(mode)))
+                XCTAssertTrue(error.localizedDescription.contains(folder), error.localizedDescription)
+                XCTAssertTrue(error.localizedDescription.contains(String(mode, radix: 8)), error.localizedDescription)
+            }
+        }
+    }
+
+    /// /tmp is world-writable with the sticky bit: still not a place for the daemon's socket.
+    func testStickyTmpIsRefused() {
+        XCTAssertThrowsError(try DaemonSocket.validateDirectory(forSocketAt: "/tmp/postd.sock")) { error in
+            guard case .directoryWritableByOthers? = error as? DaemonSocketError else {
+                return XCTFail("unexpected \(error)")
+            }
+        }
+    }
+
+    func testFolderOfAnotherUserIsRefused() throws {
+        let me = UInt32(geteuid())
+        try XCTSkipIf(me == 0, "as root every folder is owned by root, which is allowed")
+        let folder = try makeFolder(mode: 0o700)
+        let stranger = me &+ 4242
+        XCTAssertThrowsError(try DaemonSocket.validateDirectory(forSocketAt: folder + "/postd.sock", ownerUID: stranger)) { error in
+            XCTAssertEqual(error as? DaemonSocketError, .directoryWrongOwner(path: folder, owner: me, expected: stranger))
+        }
+    }
+
+    func testRootOwnedFolderPasses() throws {
+        // "/" belongs to root and is not writable by group or others.
+        XCTAssertNoThrow(try DaemonSocket.validateDirectory(forSocketAt: "/postd.sock", ownerUID: 4242))
+    }
+
+    func testSocketOwnerCheck() throws {
+        let folder = try makeFolder(mode: 0o700)
+        let missing = folder + "/missing.sock"
+        XCTAssertThrowsError(try DaemonSocket.verifySocketOwner(at: missing)) { error in
+            XCTAssertEqual(error as? DaemonSocketError, .socketMissing(path: missing))
+        }
+
+        let file = folder + "/file.sock"
+        FileManager.default.createFile(atPath: file, contents: Data())
+        XCTAssertThrowsError(try DaemonSocket.verifySocketOwner(at: file)) { error in
+            XCTAssertEqual(error as? DaemonSocketError, .notASocket(path: file))
+        }
+
+        // A symbolic link to a socket is refused too: lstat looks at the link itself.
+        let link = folder + "/link.sock"
+        try FileManager.default.createSymbolicLink(atPath: link, withDestinationPath: file)
+        XCTAssertThrowsError(try DaemonSocket.verifySocketOwner(at: link)) { error in
+            XCTAssertEqual(error as? DaemonSocketError, .notASocket(path: link))
+        }
+    }
+
+    func testSocketOwnedByAnotherUserIsRefused() throws {
+        let me = UInt32(geteuid())
+        try XCTSkipIf(me == 0, "as root the socket is owned by root, which is allowed")
+        var template = Array("/tmp/postown.XXXXXX".utf8CString)
+        guard let created = mkdtemp(&template) else { throw POSIXError(.EIO) }
+        let folder = String(cString: created)
+        defer { try? FileManager.default.removeItem(atPath: folder) }
+        let path = folder + "/s.sock"
+
+        try makeUnlistenedSocket(at: path)
+
+        XCTAssertNoThrow(try DaemonSocket.verifySocketOwner(at: path), "our own socket")
+        let stranger = me &+ 4242
+        XCTAssertThrowsError(try DaemonSocket.verifySocketOwner(at: path, currentUID: stranger)) { error in
+            XCTAssertEqual(error as? DaemonSocketError, .socketWrongOwner(path: path, owner: me, expected: stranger))
+            XCTAssertTrue(error.localizedDescription.contains("Nothing was sent"), error.localizedDescription)
+        }
+    }
 }
+

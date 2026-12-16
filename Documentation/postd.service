@@ -31,6 +31,9 @@ UMask=0077
 # /run/post holds the daemon's Unix socket, over which the CLI talks to it. Set
 # "socketPath": "/run/post/postd.sock" in /var/lib/post/.post.json to use it. systemd
 # creates the folder at start and removes it at stop; the socket itself is mode 0600.
+# The daemon refuses a socket folder that group or others can write to. With
+# "adminGroup" in .post.json, set Group= to that group and RuntimeDirectoryMode=0750
+# so its members can reach the socket (then 0660); see Linux.md.
 RuntimeDirectory=post
 RuntimeDirectoryMode=0700
 

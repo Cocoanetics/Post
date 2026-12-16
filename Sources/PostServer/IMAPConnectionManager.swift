@@ -8,7 +8,7 @@ public actor IMAPConnectionManager {
     /// connections per user (Dovecot 10 per IP, Gmail 15).
     public static let extraConnectionsPerServer = 2
 
-    private let configuration: PostConfiguration
+    private var configuration: PostConfiguration
     private var connections: [String: IMAPServer] = [:]
     /// In-flight connection tasks so concurrent callers share a single attempt.
     private var pendingConnections: [String: Task<IMAPServer, Error>] = [:]
@@ -49,6 +49,31 @@ public actor IMAPConnectionManager {
                     command: config?.command
                 )
             }
+    }
+
+    /// The configuration connections are made from.
+    public func currentConfiguration() -> PostConfiguration {
+        configuration
+    }
+
+    /// Switches to `configuration` for connections made from now on. Open connections are
+    /// kept; `dropConnections(for:)` closes those of an account whose login changed.
+    public func updateConfiguration(_ configuration: PostConfiguration) {
+        self.configuration = configuration
+    }
+
+    /// Closes the account's connections (the primary one and the extra connections made
+    /// through it) and cancels a connection attempt in flight, so the next use logs in
+    /// again with the login stored now.
+    public func dropConnections(for serverId: String) async {
+        pendingConnections.removeValue(forKey: serverId)?.cancel()
+        if let existing = connections.removeValue(forKey: serverId) {
+            do {
+                try await existing.disconnect()
+            } catch {
+                logger.warning("Disconnect failed for \(serverId): \(String(describing: error))")
+            }
+        }
     }
 
     public func defaultServerID() -> String? {
@@ -136,7 +161,13 @@ public actor IMAPConnectionManager {
 
         // If there's already a connection attempt in flight, join it
         if let pending = pendingConnections[serverId] {
-            return try await pending.value
+            let result = try await pending.value
+            // The caller that started this attempt caches its result, or disconnects it when
+            // `dropConnections(for:)` ran meanwhile. Don't hand out a discarded connection.
+            if pendingConnections[serverId] == pending || connections[serverId] === result {
+                return result
+            }
+            return try await connection(for: serverId)
         }
 
         // Create the server and start connecting.
@@ -169,11 +200,21 @@ public actor IMAPConnectionManager {
 
         do {
             let result = try await task.value
+            guard pendingConnections[serverId] == task else {
+                // `dropConnections(for:)` ran while this attempt was connecting: the login
+                // changed, and cancelling a task doesn't stop a connect or login already under
+                // way. Don't cache a connection made with the old login, and don't touch a
+                // newer attempt; connect again with the login stored now.
+                try? await result.disconnect()
+                return try await connection(for: serverId)
+            }
             connections[serverId] = result
             pendingConnections.removeValue(forKey: serverId)
             return result
         } catch {
-            pendingConnections.removeValue(forKey: serverId)
+            if pendingConnections[serverId] == task {
+                pendingConnections.removeValue(forKey: serverId)
+            }
             try? await server.disconnect()
             throw error
         }
