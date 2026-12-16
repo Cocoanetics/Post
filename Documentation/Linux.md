@@ -29,7 +29,7 @@ The store's folder holds:
   or base64 or hex text of them.
 - Post refuses to use the folder, the key or the store if it belongs to another user or if
   other users can access it (folder stricter than `0700`, files than `0600`). The error says
-  which path and which `chmod` fixes it. `postd` won't start until it is fixed.
+  which path and which `chmod` fixes it. The daemon won't start until it is fixed.
 - Post never logs secret values.
 
 **A lost key means re-adding the secrets.** Nothing else can decrypt `secrets.enc`. If the key
@@ -42,13 +42,13 @@ those backups as private as the store itself.
 File permissions separate *users*, not processes. What the encryption buys you depends on
 who the daemon runs as.
 
-**Same user (the simple setup).** `postd` runs as you, with the store in
+**Same user (the simple setup).** The daemon runs as you, with the store in
 `~/.local/share/post`. Any program running as you can read the key and the store, just as it
 can read `~/.post.json`. The encryption then only protects *copies* of `secrets.enc` that
 travel without the key: a backup or a synced folder that excludes `secret.key`. Use this on a
 single-user machine, or for trying Post out.
 
-**Dedicated service user (recommended for servers).** `postd` runs as the system user
+**Dedicated service user (recommended for servers).** The daemon runs as the system user
 `post`, with the store in `/var/lib/post` (mode `0700`). Your own account, and everything
 running as it, cannot read the store or the key. Only root and `post` can. That is real
 separation. Moving the key into an encrypted systemd credential
@@ -58,7 +58,7 @@ separation. Moving the key into an encrypted systemd credential
 Root can always read everything; this protects against other users and their programs,
 not against an administrator.
 
-## Running postd as a service
+## Running the daemon as a service
 
 [`postd.service`](postd.service) is a sample unit for the dedicated-user setup.
 
@@ -68,7 +68,7 @@ sudo useradd --system --home-dir /var/lib/post --shell /usr/sbin/nologin post
 sudo install -d -o post -g post -m 0700 /var/lib/post
 
 # 2. The binaries
-sudo install -m 0755 .build/release/postd .build/release/post /usr/local/bin/
+sudo install -m 0755 .build/release/post /usr/local/bin/
 
 # 3. The unit (keeps /var/lib/post owned by post, mode 0700)
 sudo cp Documentation/postd.service /etc/systemd/system/postd.service
@@ -126,7 +126,7 @@ enable the line, restart the daemon, then delete `/var/lib/post/secret.key`.
 
 ## Running as yourself
 
-Without a service user, `postd start` and `post` share `~/.local/share/post` (or
+Without a service user, `post daemon start` and the other `post` commands share `~/.local/share/post` (or
 `$XDG_DATA_HOME/post`). Set `POST_SECRETS_DIR` to put the store elsewhere; set it the same for
 the daemon and the CLI.
 

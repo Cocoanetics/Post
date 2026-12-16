@@ -12,7 +12,7 @@ metadata:
     emoji: "🏤"
     os: ["darwin"]
     requires:
-      bins: ["post", "postd"]
+      bins: ["post"]
     install:
       - id: brew
         kind: brew
@@ -23,7 +23,7 @@ metadata:
 
 # Post
 
-Use the `post` CLI for email tasks and `postd` for the background daemon.
+Use the `post` CLI for email tasks and `post daemon` for the background daemon (`postd` is an alias for `post daemon`).
 
 ## Read First
 

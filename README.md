@@ -12,10 +12,12 @@ Post pulls together [SwiftMail](https://github.com/Cocoanetics/SwiftMail), [Swif
 
 ## Architecture
 
-Post is three things in one package:
+Post is three things in one package, all in one `post` binary:
 
-### `postd` — The Daemon
+### `post daemon` — The Daemon
 A lightweight process that maintains persistent IMAP connections to all your configured mail servers. Optionally, it can use IMAP IDLE on any mailbox (INBOX, Sent, a custom folder, etc.) to get instant push notifications when messages arrive or change. When a change is detected, it can trigger a custom command — a shell script, a webhook call, whatever you need.
+
+Run it with `post daemon start` (or `post daemon run` in the foreground, for launchd or systemd). `postd`, the daemon's former executable, is now an alias for `post daemon`: Homebrew installs it as a symlink, so `postd start` and existing Launch Agents keep working.
 
 ### MCP Server
 The daemon doubles as an [MCP](https://modelcontextprotocol.io) (Model Context Protocol) server, exposing your email to AI agents. Agents can list servers, search messages, fetch content, download attachments, move/copy/flag messages, draft emails, and more — all through a standardized tool interface.
@@ -42,7 +44,7 @@ post draft --to colleague@example.com --subject "Update" --body email.md
 ┌─────────────┐                         ┌──────────────────┐
 │  post CLI   │◄── Bonjour + HTTP ─────►│                  │
 └─────────────┘                         │                  │──── IMAP IDLE ──► Mail Server 1
-                                        │  postd daemon    │──── IMAP IDLE ──► Mail Server 2
+                                        │  post daemon     │──── IMAP IDLE ──► Mail Server 2
 ┌─────────────┐                         │                  │──── IMAP IDLE ──► Mail Server 3
 │  AI Agents  │◄── MCP (TCP) ──────────►│                  │
 └─────────────┘                         └──────────────────┘
@@ -114,7 +116,7 @@ post credential set --server personal --protocol smtp --host smtp.gmail.com
 echo '{ "servers": { "personal": {} } }' > ~/.post.json
 
 # Start the daemon
-postd start
+post daemon start
 ```
 
 📖 **[Daemon Setup & Configuration →](Documentation/Daemon.md)** — configuration options, IMAP IDLE, Launch Agent setup, credential management

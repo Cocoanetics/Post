@@ -12,10 +12,9 @@ let package = Package(
             name: "PostServer",
             targets: ["PostServer"]
         ),
-        .executable(
-            name: "postd",
-            targets: ["postd"]
-        ),
+        // One binary is both the CLI and the daemon (`post daemon …`). Started
+        // as `postd` — a symlink the Homebrew formula installs — it behaves like
+        // the former `postd` executable.
         .executable(
             name: "post",
             targets: ["post"]
@@ -131,7 +130,7 @@ let package = Package(
             ]
         ),
         .executableTarget(
-            name: "postd",
+            name: "post",
             dependencies: [
                 "PostServer",
                 .product(name: "SwiftMCP", package: "SwiftMCP"),
@@ -139,20 +138,11 @@ let package = Package(
                 .product(name: "Logging", package: "swift-log")
             ]
         ),
-        .executableTarget(
-            name: "post",
-            dependencies: [
-                "PostServer",
-                .product(name: "SwiftMCP", package: "SwiftMCP"),
-                .product(name: "ArgumentParser", package: "swift-argument-parser")
-            ]
-        ),
         .testTarget(
             name: "PostCLITests",
             dependencies: [
                 "PostServer",
-                "post",
-                "postd"
+                "post"
             ]
         )
     ]

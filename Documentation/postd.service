@@ -1,4 +1,4 @@
-# Sample systemd unit: runs postd as the dedicated system user `post`.
+# Sample systemd unit: runs the Post daemon as the dedicated system user `post`.
 # See Documentation/Linux.md for the setup steps and what this protects against.
 #
 #   sudo useradd --system --home-dir /var/lib/post --shell /usr/sbin/nologin post
@@ -6,7 +6,7 @@
 #   sudo systemctl daemon-reload && sudo systemctl enable --now postd
 
 [Unit]
-Description=Post mail daemon (postd)
+Description=Post mail daemon
 Documentation=https://github.com/Cocoanetics/Post/blob/main/Documentation/Linux.md
 Wants=network-online.target
 After=network-online.target
@@ -15,13 +15,13 @@ After=network-online.target
 Type=simple
 User=post
 Group=post
-ExecStart=/usr/local/bin/postd start --foreground
+ExecStart=/usr/local/bin/post daemon run
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=5
 
 # /var/lib/post holds the config (~/.post.json, as post's home), the PID file
-# and the encrypted secret store. Only `post` may enter it: postd refuses to use
+# and the encrypted secret store. Only `post` may enter it: the daemon refuses to use
 # a secret store folder, key or file that other users can read.
 StateDirectory=post
 StateDirectoryMode=0700
@@ -29,7 +29,7 @@ Environment=POST_SECRETS_DIR=/var/lib/post
 UMask=0077
 
 # Optional: keep the store's key out of /var/lib/post as an encrypted systemd
-# credential (tied to this machine, or its TPM). Without this line postd creates
+# credential (tied to this machine, or its TPM). Without this line the daemon creates
 # /var/lib/post/secret.key (mode 0600) on first use. See Linux.md before
 # switching an existing store over: it must be created with the same key.
 #LoadCredentialEncrypted=post-secret-key:/etc/credstore.encrypted/post-secret-key

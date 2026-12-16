@@ -12,8 +12,9 @@ Verify:
 
 ```bash
 post --version
-postd --version
 ```
+
+One `post` binary is both the CLI and the daemon. Homebrew also installs `postd`, a symlink to it that takes the daemon's commands (`postd start` is `post daemon start`).
 
 ## 2. Store IMAP credentials in the Keychain
 
@@ -89,16 +90,18 @@ Create `~/.post.json` only when you want daemon behavior such as:
 ## 4. Start the daemon
 
 ```bash
-postd start
-postd status
-postd stop
+post daemon start
+post daemon status
+post daemon stop
 ```
 
-For debugging:
+For debugging, run it in the foreground:
 
 ```bash
-postd start --foreground
+post daemon run
 ```
+
+`postd` is an alias: the same binary, started under that name (Homebrew installs it as a symlink to `post`), takes the daemon's commands directly — `postd start`, `postd stop`, `postd reload`, `postd status`, `postd run` — and a bare `postd` starts the daemon in the background, as before. Existing Launch Agents that run `postd start --foreground` keep working.
 
 ## 5. Create scoped API keys for agents
 
@@ -192,7 +195,7 @@ Expected result: Post rejects the request because the token is not authorized fo
 
 ## 8. Optional: Auto-start with LaunchAgent
 
-To have `postd` auto-start on login and restart if it crashes:
+To have the daemon auto-start on login and restart if it crashes:
 
 1. Create `~/Library/LaunchAgents/com.cocoanetics.postd.plist`:
 
@@ -206,9 +209,9 @@ To have `postd` auto-start on login and restart if it crashes:
        <string>com.cocoanetics.postd</string>
        <key>ProgramArguments</key>
        <array>
-           <string>/opt/homebrew/bin/postd</string>
-           <string>start</string>
-           <string>--foreground</string>
+           <string>/opt/homebrew/bin/post</string>
+           <string>daemon</string>
+           <string>run</string>
        </array>
        <key>RunAtLoad</key>
        <true/>
@@ -231,7 +234,7 @@ To have `postd` auto-start on login and restart if it crashes:
 
    ```bash
    launchctl list | grep postd
-   postd status
+   post daemon status
    ```
 
 To stop or restart:
@@ -240,6 +243,8 @@ To stop or restart:
 launchctl unload ~/Library/LaunchAgents/com.cocoanetics.postd.plist
 launchctl load ~/Library/LaunchAgents/com.cocoanetics.postd.plist
 ```
+
+A plist written for an earlier release, which runs `/opt/homebrew/bin/postd start --foreground`, keeps working: `postd` is a symlink to `post` and takes the same commands.
 
 See [Post Documentation/Daemon.md](https://github.com/Cocoanetics/Post/blob/main/Documentation/Daemon.md) for full details.
 
