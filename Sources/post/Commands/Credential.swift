@@ -4,7 +4,7 @@ import PostServer
 
 extension ConnectionSecurity: ExpressibleByArgument {}
 
-/// Which login a Keychain credential is for.
+/// Which login a stored credential is for.
 enum CredentialProtocol: String, ExpressibleByArgument, CaseIterable {
     case imap
     case smtp
@@ -18,14 +18,12 @@ enum CredentialProtocol: String, ExpressibleByArgument, CaseIterable {
 
     var label: String { rawValue.uppercased() }
 
-    #if canImport(Security)
     var credentialType: KeychainCredentialStore.CredentialType {
         switch self {
         case .imap: return .imap
         case .smtp: return .smtp
         }
     }
-    #endif
 
     /// Host, port, username and password already known from the config. SMTP prefers
     /// `smtp.credentials`, then the IMAP host and username; an IMAP port is never used for SMTP.
@@ -49,14 +47,14 @@ enum CredentialProtocol: String, ExpressibleByArgument, CaseIterable {
 extension PostCLI {
     struct Credential: ParsableCommand {
         static let configuration = CommandConfiguration(
-            abstract: "Manage IMAP and SMTP credentials in the Keychain",
+            abstract: "Manage IMAP and SMTP credentials in the secret store (the Keychain on macOS)",
             subcommands: [Set.self, AddOAuth.self, Delete.self, List.self]
         )
 
         struct Set: ParsableCommand {
             static let configuration = CommandConfiguration(
                 commandName: "set",
-                abstract: "Store IMAP or SMTP credentials in the Keychain",
+                abstract: "Store IMAP or SMTP credentials in the secret store",
                 discussion: """
                     --protocol selects which login this is (default imap). For smtp the default port is 465. \
                     Missing values fall back to the server's smtp.credentials in ~/.post.json, then to its \
@@ -87,13 +85,12 @@ extension PostCLI {
             var password: String?
 
             func run() throws {
-                #if canImport(Security)
                 let config = try? PostConfiguration.load()
                 if let config, config.server(withID: server) == nil {
                     throw PostConfigurationError.unknownServer(server)
                 }
 
-                // An IMAP login kept in the Keychain is the first fallback for the SMTP host and username.
+                // An IMAP login kept in the secret store is the first fallback for the SMTP host and username.
                 var keychainIMAP: (host: String, username: String)?
                 if credentialProtocol == .smtp {
                     let keychain = KeychainCredentialStore()
@@ -137,18 +134,14 @@ extension PostCLI {
                     type: credentialProtocol.credentialType,
                     security: security ?? fallbackCredentials.security
                 )
-                print("\(credentialProtocol.label) credential stored for server '\(server)' in the login keychain.")
-                #else
-                print("Keychain is not available on this platform.")
-                throw ExitCode.failure
-                #endif
+                print("\(credentialProtocol.label) credential stored for server '\(server)' in \(store.displayName).")
             }
         }
 
         struct AddOAuth: AsyncParsableCommand {
             static let configuration = CommandConfiguration(
                 commandName: "add-oauth",
-                abstract: "Authorize an account with OAuth 2.0 (XOAUTH2) and store the tokens in the Keychain",
+                abstract: "Authorize an account with OAuth 2.0 (XOAUTH2) and store the tokens in the secret store",
                 discussion: """
                     Without --refresh-token or --access-token, opens the provider's consent page in \
                     your browser and receives the result on a short-lived 127.0.0.1 listener (PKCE S256). \
@@ -203,7 +196,6 @@ extension PostCLI {
             var noBrowser = false
 
             func run() async throws {
-                #if canImport(Security) && canImport(CryptoKit) && canImport(Network)
                 let google = OAuthProvider.google
                 func endpoint(_ value: String?, default fallback: URL) throws -> URL {
                     guard let value else { return fallback }
@@ -241,6 +233,7 @@ extension PostCLI {
                         smtpPort: provider.smtpPort
                     )
                 } else {
+                    #if canImport(CryptoKit) && canImport(Network)
                     let request = OAuthAuthorizationFlow.Request(
                         email: email,
                         clientID: resolvedClientID,
@@ -261,22 +254,22 @@ extension PostCLI {
                         }
                         print("Waiting for the authorization to finish…")
                     }
+                    #else
+                    throw ValidationError(
+                        "Authorizing in the browser is not available on this platform. Authorize on a Mac, or pass --refresh-token from an existing authorization.")
+                    #endif
                 }
 
                 let store = KeychainCredentialStore()
                 try store.storeOAuth(id: server, host: provider.imapHost, port: provider.imapPort, credentials: credentials)
-                print("OAuth credential stored for server '\(server)' in the login keychain.")
-                #else
-                print("OAuth is not available on this platform.")
-                throw ExitCode.failure
-                #endif
+                print("OAuth credential stored for server '\(server)' in \(store.displayName).")
             }
         }
 
         struct Delete: ParsableCommand {
             static let configuration = CommandConfiguration(
                 commandName: "delete",
-                abstract: "Remove IMAP or SMTP credentials from the Keychain"
+                abstract: "Remove IMAP or SMTP credentials from the secret store"
             )
 
             @Option(name: .long, help: "Server identifier")
@@ -286,14 +279,9 @@ extension PostCLI {
             var credentialProtocol: CredentialProtocol = .imap
 
             func run() throws {
-                #if canImport(Security)
                 let store = KeychainCredentialStore()
                 try store.delete(label: server, type: credentialProtocol.credentialType)
                 print("\(credentialProtocol.label) credential deleted.")
-                #else
-                print("Keychain is not available on this platform.")
-                throw ExitCode.failure
-                #endif
             }
         }
 
@@ -307,7 +295,6 @@ extension PostCLI {
             var credentialProtocol: CredentialProtocol?
 
             func run() throws {
-                #if canImport(Security)
                 let store = KeychainCredentialStore()
                 let protocols = credentialProtocol.map { [$0] } ?? CredentialProtocol.allCases
                 let credentials = try protocols
@@ -340,10 +327,6 @@ extension PostCLI {
                 for cred in credentials {
                     print("\(cred.id.padded(to: idWidth))  \(protocolName(cred).padded(to: protocolWidth))  \(cred.username.padded(to: userWidth))  \(securityName(cred).padded(to: securityWidth))  \(cred.host):\(cred.port)")
                 }
-                #else
-                print("Keychain is not available on this platform.")
-                throw ExitCode.failure
-                #endif
             }
         }
 

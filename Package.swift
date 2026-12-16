@@ -100,6 +100,9 @@ let package = Package(
         // resolve … swift-archive".
         .package(url: "https://github.com/Cocoanetics/SwiftText", .upToNextMajor(from: "2.9.0")),
         .package(url: "https://github.com/apple/swift-argument-parser", from: "1.3.0"),
+        // AES-GCM for the encrypted secret store on Linux (#73); CryptoKit on Apple
+        // platforms. Already in the graph through SwiftMCP and swift-certificates.
+        .package(url: "https://github.com/apple/swift-crypto.git", "3.0.0" ..< "5.0.0"),
         // 1.11.0 introduced LogEvent, which both OSLogHandlers implement.
         .package(url: "https://github.com/apple/swift-log.git", from: "1.11.0"),
         // Not used directly: SwiftPM fails to resolve this trait-gated transitive
@@ -120,7 +123,8 @@ let package = Package(
                 .product(name: "SwiftTextHTML", package: "SwiftText"),
                 .product(name: "SwiftTextCore", package: "SwiftText"),
                 .product(name: "SwiftTextRender", package: "SwiftText"),
-                .product(name: "Logging", package: "swift-log")
+                .product(name: "Logging", package: "swift-log"),
+                .product(name: "Crypto", package: "swift-crypto")
             ],
             plugins: [
                 .plugin(name: "PostVersionGeneratorPlugin")

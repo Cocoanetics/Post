@@ -14,18 +14,17 @@ public actor IMAPConnectionManager {
     private var pendingConnections: [String: Task<IMAPServer, Error>] = [:]
     private let logger = Logger(label: "com.cocoanetics.Post.IMAPConnectionManager")
     private let tokenService: OAuthTokenService
+    private let credentialStore: CredentialStore
 
-    public init(configuration: PostConfiguration, tokenService: OAuthTokenService? = nil) {
+    public init(
+        configuration: PostConfiguration,
+        credentialStore: CredentialStore = CredentialStore(),
+        tokenService: OAuthTokenService? = nil
+    ) {
         self.configuration = configuration
-        if let tokenService {
-            self.tokenService = tokenService
-        } else {
-            #if canImport(Security)
-            self.tokenService = OAuthTokenService(store: KeychainOAuthCredentialStore())
-            #else
-            self.tokenService = OAuthTokenService(store: UnavailableOAuthCredentialStore())
-            #endif
-        }
+        self.credentialStore = credentialStore
+        self.tokenService = tokenService
+            ?? OAuthTokenService(store: OAuthCredentialStore(credentials: credentialStore))
     }
 
     /// A current access token for an OAuth account, refreshed first when it is about to expire.
@@ -41,7 +40,7 @@ public actor IMAPConnectionManager {
                 let config = configuration.server(withID: id)
                 // Credentials may live in the keychain rather than inline config, so resolve
                 // them the same way connections do instead of reading config.credentials directly.
-                let resolved = try? configuration.resolveCredentials(forServer: id)
+                let resolved = try? configuration.resolveCredentials(forServer: id, store: credentialStore)
                 return ServerInfo(
                     id: id,
                     host: resolved?.host,
@@ -64,7 +63,7 @@ public actor IMAPConnectionManager {
     }
     
     public func resolveCredentials(forServer serverId: String) throws -> PostConfiguration.ResolvedCredentials {
-        try configuration.resolveCredentials(forServer: serverId)
+        try configuration.resolveCredentials(forServer: serverId, store: credentialStore)
     }
     
     public func resolveSMTPCredentials(forServer serverId: String) throws -> PostConfiguration.ResolvedCredentials {
@@ -81,9 +80,8 @@ public actor IMAPConnectionManager {
             )
         }
         
-        // Fall back to keychain
-        #if canImport(Security)
-        let store = KeychainCredentialStore()
+        // Fall back to the secret store
+        let store = credentialStore
         let smtpKey = OAuthCredentialKey(label: serverId, service: .smtp)
         if let entry = try? store.oauthCredentials(forLabel: serverId, type: .smtp) {
             return PostConfiguration.ResolvedCredentials(
@@ -115,7 +113,6 @@ public actor IMAPConnectionManager {
                 security: cred.security
             )
         }
-        #endif
         throw PostConfigurationError.noSMTPCredentials(serverId)
     }
 
@@ -125,7 +122,7 @@ public actor IMAPConnectionManager {
     /// connection attempt. The actor is released during network I/O (connect + login)
     /// so other callers can proceed.
     public func connection(for serverId: String) async throws -> IMAPServer {
-        let resolved = try configuration.resolveCredentials(forServer: serverId)
+        let resolved = try configuration.resolveCredentials(forServer: serverId, store: credentialStore)
 
         // Return cached connection if still alive
         if let existing = connections[serverId] {

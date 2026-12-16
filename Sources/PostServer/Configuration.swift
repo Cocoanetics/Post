@@ -141,17 +141,14 @@ public struct PostConfiguration: Codable, Sendable {
 
     var mergedServers = explicitServers
 
-    #if canImport(Security)
-      let store = KeychainCredentialStore()
-      if let keychainItems = try? store.list() {
-        for item in keychainItems {
-          if mergedServers[item.id] == nil {
-            // Auto-generate server entry with default settings
-            mergedServers[item.id] = ServerConfiguration()
-          }
+    if let storedItems = try? CredentialStore().list() {
+      for item in storedItems {
+        if mergedServers[item.id] == nil {
+          // Auto-generate server entry with default settings
+          mergedServers[item.id] = ServerConfiguration()
         }
       }
-    #endif
+    }
 
     guard !mergedServers.isEmpty else {
       throw PostConfigurationError.noServersConfigured
@@ -168,32 +165,32 @@ public struct PostConfiguration: Codable, Sendable {
     servers.keys.sorted().first
   }
 
-  public func resolveCredentials(forServer id: String) throws -> ResolvedCredentials {
+  /// The IMAP login of a server: from the secret store first, then inline in the config.
+  public func resolveCredentials(
+    forServer id: String, store: CredentialStore = CredentialStore()
+  ) throws -> ResolvedCredentials {
     guard let server = server(withID: id) else {
       throw PostConfigurationError.unknownServer(id)
     }
 
-    #if canImport(Security)
-      let store = KeychainCredentialStore()
-      if let entry = try store.oauthCredentials(forLabel: id) {
-        return ResolvedCredentials(
-          host: entry.credential.host,
-          port: entry.credential.port,
-          username: entry.oauth.email,
-          password: "",
-          oauth: OAuthCredentialKey(label: id, service: .imap)
-        )
-      }
-      if let keychainEntry = try store.fullCredentials(forLabel: id) {
-        return ResolvedCredentials(
-          host: keychainEntry.credential.host,
-          port: keychainEntry.credential.port,
-          username: keychainEntry.credential.username,
-          password: keychainEntry.password,
-          security: keychainEntry.credential.security
-        )
-      }
-    #endif
+    if let entry = try store.oauthCredentials(forLabel: id) {
+      return ResolvedCredentials(
+        host: entry.credential.host,
+        port: entry.credential.port,
+        username: entry.oauth.email,
+        password: "",
+        oauth: OAuthCredentialKey(label: id, service: .imap)
+      )
+    }
+    if let storedEntry = try store.fullCredentials(forLabel: id) {
+      return ResolvedCredentials(
+        host: storedEntry.credential.host,
+        port: storedEntry.credential.port,
+        username: storedEntry.credential.username,
+        password: storedEntry.password,
+        security: storedEntry.credential.security
+      )
+    }
 
     if let inline = server.credentials, !inline.password.isEmpty {
       return ResolvedCredentials(

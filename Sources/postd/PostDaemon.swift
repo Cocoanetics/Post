@@ -113,9 +113,14 @@ extension PostDaemon {
                 daemonLogger.info("API key scopes authorized and loaded (\(keyCount) key(s)).")
             } catch {
                 daemonLogger.error("Failed to authorize API key scopes at startup: \(String(describing: error))")
+                #if canImport(Security)
+                let hint = "Authorize postd for \"Post API Keys\" and start again."
+                #else
+                let hint = "Fix the secret store and start again."
+                #endif
                 throw ValidationError(
                     """
-                    Unable to access API key scopes in Keychain. Authorize postd for "Post API Keys" and start again.
+                    Unable to access API key scopes in \(SecretStores.default.displayName). \(hint)
                     Underlying error: \(error.localizedDescription)
                     """
                 )
