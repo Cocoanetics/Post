@@ -151,6 +151,9 @@ fi
 gh release upload "$TAG" "$ZIP" -R "$REPO" --clobber
 
 marker="SHA-256 of \`$ZIP_NAME\`:"
-notes=$(gh release view "$TAG" -R "$REPO" --json body --jq .body | grep -vF "$marker" || true)
+# Read the notes on their own, so a failed read aborts instead of replacing the
+# changelog with only the checksum; only grep's "no lines left" status is tolerated.
+body=$(gh release view "$TAG" -R "$REPO" --json body --jq .body)
+notes=$(grep -vF "$marker" <<<"$body" || [[ $? -eq 1 ]])
 printf '%s\n\n%s `%s`\n' "$notes" "$marker" "$SHA" | gh release edit "$TAG" -R "$REPO" --notes-file -
 echo "Uploaded $ZIP_NAME to $TAG ($SHA)"
