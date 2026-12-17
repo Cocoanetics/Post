@@ -444,13 +444,27 @@ public actor PostServer {
         return try await deleteCredentialNow(server: server, credentialProtocol: credentialProtocol)
     }
 
-    /// Lists the stored IMAP and SMTP logins without passwords or tokens. Management tool: only for
-    /// local callers over the daemon's Unix socket.
+    /// Lists the IMAP and SMTP logins without passwords or tokens: those in the secret store, and
+    /// those with a plain-text password still in ~/.post.json (marked fromConfigFile). Management
+    /// tool: only for local callers over the daemon's Unix socket.
     /// - Parameter credentialProtocol: Only this kind: imap or smtp (default: both)
     @MCPTool
     public func listCredentials(credentialProtocol: CredentialProtocol? = nil) async throws -> [CredentialInfo] {
         try await assertManagementAllowed()
         return try listCredentialsNow(credentialProtocol: credentialProtocol)
+    }
+
+    /// Moves the plain-text IMAP and SMTP passwords of ~/.post.json into the secret store. Each
+    /// login is stored and read back; only then are the `password` fields removed from the file,
+    /// whose previous contents go to ~/.post.json.bak. A server whose stored login has a different
+    /// host or username is reported as a conflict and left untouched. Returns a report per server,
+    /// without passwords. Management tool: only for local callers over the daemon's Unix socket.
+    /// - Parameter server: Only this server ID (default: every server with a password in the file)
+    /// - Parameter keepConfig: Copy into the store but leave ~/.post.json unchanged, for a file shared between machines
+    @MCPTool
+    public func importCredentials(server: String? = nil, keepConfig: Bool = false) async throws -> CredentialImportReport {
+        try await assertManagementAllowed()
+        return try await importCredentialsNow(server: server, keepConfig: keepConfig)
     }
 
     /// Lists all configured IMAP servers with their connection details

@@ -222,7 +222,17 @@ post credential list                   # both kinds
 post credential list --protocol smtp   # only SMTP logins
 ```
 
-Shows server, protocol, username, security (`oauth` for an OAuth login) and host; never a password or token.
+Shows server, protocol, username, security (`oauth` for an OAuth login), host and source; never a password or token. Logins whose password is still in plain text in `~/.post.json` are listed with the source `config file`, and a note on stderr points to `post credential import`.
+
+#### `post credential import` — Move passwords out of `~/.post.json`
+
+```bash
+post credential import                    # every server with a password in ~/.post.json
+post credential import --server work      # only this server
+post credential import --keep-config      # copy into the secret store, leave ~/.post.json unchanged
+```
+
+The daemon copies each IMAP and SMTP login with a password in `~/.post.json` into its secret store, reads it back, and only then removes the `password` fields from the file. The previous file is saved as `~/.post.json.bak` (it still holds the passwords). A server whose stored login has a different host or username is reported as a conflict and left untouched; the command then exits with a failure status. Use `--keep-config` for a file synced between machines: import with it on each machine, then once without it. See [Moving passwords out of `~/.post.json`](Daemon.md#moving-passwords-out-of-postjson).
 
 #### `post credential delete` — Remove credentials
 

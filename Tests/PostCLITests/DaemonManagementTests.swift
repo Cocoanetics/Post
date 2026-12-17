@@ -366,12 +366,18 @@ final class DaemonManagementTests: XCTestCase {
 
         // Listing never returns a secret.
         let listed = try await client.listCredentials(credentialProtocol: nil)
-        XCTAssertEqual(listed.map { "\($0.server)/\($0.credentialProtocol)" }, ["home/imap", "work/imap", "work/smtp"])
+        XCTAssertEqual(
+            listed.filter { $0.fromConfigFile != true }.map { "\($0.server)/\($0.credentialProtocol)" },
+            ["home/imap", "work/imap", "work/smtp"])
+        // The file's logins are listed too, marked, while their passwords are still in it (#73).
+        XCTAssertEqual(
+            listed.filter { $0.fromConfigFile == true }.map { "\($0.server)/\($0.credentialProtocol)" },
+            ["home/imap", "work/imap"])
         let json = String(decoding: try JSONEncoder().encode(listed), as: UTF8.self)
         for secret in ["old-secret", "new-secret", "smtp-secret", "home-secret"] {
             XCTAssertFalse(json.contains(secret), "the listing contains \(secret)")
         }
-        let onlySMTP = try await client.listCredentials(credentialProtocol: .smtp)
+        let onlySMTP = try await client.listCredentials(credentialProtocol: .smtp).filter { $0.fromConfigFile != true }
         XCTAssertEqual(onlySMTP.map(\.server), ["work"])
 
         // Deleting the stored login falls back to the file's again.

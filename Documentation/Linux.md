@@ -11,7 +11,9 @@ daemon over a Unix socket on both platforms; other MCP clients use `httpPort` on
 | Protected by | the Keychain and your login password | file permissions and a key file (or a systemd credential) |
 
 Plain-text `credentials` in `~/.post.json` keep working on both. Post looks in the secret
-store first and falls back to the config file, as before.
+store first and falls back to the config file, as before. `post credential import` moves them
+into the secret store and removes them from the file (see
+[Moving passwords out of `~/.post.json`](Daemon.md#moving-passwords-out-of-postjson)).
 
 ## The encrypted store
 

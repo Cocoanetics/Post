@@ -46,6 +46,7 @@ cp -R /tmp/Post/Skills/post ~/Developer/Skills/post
    ```bash
    post credential set --server work --host imap.example.com --port 993 --username you@example.com
    ```
+   Passwords already in `~/.post.json`? `post credential import` moves them into the daemon's secret store.
 
 3. **Create scoped API key:**
    ```bash
