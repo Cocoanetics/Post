@@ -6,7 +6,9 @@
 # The Release binaries workflow runs this for x86_64 and aarch64 when a release
 # is published. It does not sign with a Developer ID and it does not use the
 # `release` environment's secrets. The workflow attests the tarball between
-# POST_STAGE=build and POST_STAGE=upload, the same way it attests the macOS zip.
+# POST_STAGE=build and POST_STAGE=upload, the same way it attests the macOS zip,
+# and with POST_SKIP_NOTES=1 so Scripts/release-notes.sh can record every
+# checksum in one later edit.
 # Scripts/release-binaries.sh stays the macOS-only fallback.
 #
 # Safe to re-run: a release that already has the tarball is left alone, because
@@ -29,6 +31,9 @@
 #                       upload and writes tarball= and sha256= to $GITHUB_OUTPUT
 #                       when that is set. upload uploads POST_TARBALL.
 #   POST_TARBALL        For POST_STAGE=upload: the tarball to upload.
+#   POST_SKIP_NOTES=1   Upload without editing the release notes. The workflow
+#                       sets this; Scripts/release-notes.sh writes every
+#                       checksum afterwards, in one edit.
 #   POST_SKIP_RELEASE_CHECK=1
 #                       Build even without asking GitHub whether the asset is
 #                       already there (the workflow checks on the host, then
@@ -64,10 +69,11 @@ case "$STAGE" in
     *) fail "POST_STAGE must be all, build or upload, not '$STAGE'." ;;
 esac
 
-# Uploads $TARBALL to the release and notes $SHA in the release notes.
+# Uploads $TARBALL to the release. A local run also notes $SHA. The workflow
+# sets POST_SKIP_NOTES=1 and lets the single notes job write every checksum.
 upload_tarball() {
     if [[ "$DRY_RUN" == 1 ]]; then
-        echo "[dry run] would upload $TARBALL_NAME to $REPO release $TAG and add its sha256 to the notes"
+        echo "[dry run] would upload $TARBALL_NAME to $REPO release $TAG"
         return 0
     fi
     # Without --clobber, GitHub refuses a second asset of the same name, so if
@@ -81,6 +87,10 @@ upload_tarball() {
             return 0
         fi
         fail "could not upload $TARBALL_NAME to $TAG"
+    fi
+    if [[ "${POST_SKIP_NOTES:-0}" == 1 ]]; then
+        echo "Uploaded $TARBALL_NAME to $TAG ($SHA); checksums are recorded by the notes job"
+        return 0
     fi
     note_release_sha "$REPO" "$TAG" "$TARBALL_NAME" "$SHA"
     echo "Uploaded $TARBALL_NAME to $TAG ($SHA)"

@@ -1,10 +1,11 @@
 # Builds release binaries and attests them.
 #
 # macOS: the universal `post` binary, signed with the Developer ID Application
-# certificate, uploaded as post-<version>-macos.zip. The build, signing,
-# checksum and upload happen in Scripts/release-binaries.sh, which the release
-# Mac can also run as a fallback. The certificate lives in secrets of the
-# `release` environment, which only admits tags and waits for approval.
+# certificate, uploaded as post-<version>-macos.zip. The build, signing and
+# upload happen in Scripts/release-binaries.sh, which the release Mac can also
+# run as a fallback. The certificate lives in secrets of the `release`
+# environment, which only admits tags and waits for approval. A later job
+# writes every archive's SHA-256 into the release notes in one edit.
 #
 # Linux: fully static musl binaries for x86_64 and aarch64, uploaded as
 # post-<version>-linux-<arch>.tar.gz. Those jobs do not use the `release`
@@ -177,11 +178,14 @@ jobs:
         with:
           subject-path: ${{ steps.build.outputs.zip }}
 
+      # Checksums are not written here. The notes job below does that once,
+      # after every archive job has finished, so parallel edits cannot drop a line.
       - name: Upload
         if: steps.build.outputs.zip != ''
         env:
           GH_TOKEN: ${{ github.token }}
           POST_STAGE: upload
+          POST_SKIP_NOTES: "1"
           POST_ZIP: ${{ steps.build.outputs.zip }}
         run: Scripts/release-binaries.sh "$RELEASE_VERSION"
 
@@ -313,5 +317,33 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           POST_STAGE: upload
+          POST_SKIP_NOTES: "1"
           POST_TARBALL: ${{ steps.build.outputs.tarball }}
         run: Scripts/release-linux.sh "$RELEASE_VERSION"
+
+  # One writer for the release notes. The archive jobs upload only; they do
+  # not edit the notes, because two successful read-after-write updates can
+  # still drop each other's checksum.
+  notes:
+    name: Record checksums
+    needs: [resolve, sign, linux]
+    if: always() && !cancelled() && needs.resolve.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      RELEASE_VERSION: ${{ needs.resolve.outputs.version }}
+      RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+      POST_REQUIRE_MACOS: ${{ needs.sign.result == 'success' && '1' || '0' }}
+      POST_REQUIRE_LINUX: ${{ needs.linux.result == 'success' && '1' || '0' }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ needs.resolve.outputs.tag }}
+          persist-credentials: false
+
+      - name: Add checksums to the release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: Scripts/release-notes.sh "$RELEASE_VERSION"

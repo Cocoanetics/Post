@@ -7,8 +7,9 @@ MissionControl's release recipe for Post runs these after it has tagged
 
 | Script | What it does |
 | --- | --- |
-| `release-binaries.sh` | Builds the universal (arm64 + x86_64) `post` binary, signs it with the Developer ID Application certificate, zips it as `post-<version>-macos.zip`, uploads that to the release and adds its sha256 to the release notes. Needs Swift 6.4, the certificate and a signed-in `gh`. The [Release binaries workflow](#signing-in-github-actions) runs it in GitHub Actions when the release is published; on the release Mac it is the fallback. macOS only. |
-| `release-linux.sh` | Builds one fully static Linux `post` (`x86_64` or `aarch64`, musl via the Static Linux SDK), packs `post` and a `postd` symlink into `post-<version>-linux-<arch>.tar.gz`, uploads that and adds its sha256 to the release notes. Needs a swift.org Swift 6.4 toolchain (not Xcode's) and a signed-in `gh`. The workflow runs it; there is no release-Mac fallback. |
+| `release-binaries.sh` | Builds the universal (arm64 + x86_64) `post` binary, signs it with the Developer ID Application certificate, zips it as `post-<version>-macos.zip` and uploads that to the release. A local run also adds its sha256 to the release notes. Needs Swift 6.4, the certificate and a signed-in `gh`. The [Release binaries workflow](#signing-in-github-actions) runs it with `POST_SKIP_NOTES=1` when the release is published; on the release Mac it is the fallback. macOS only. |
+| `release-linux.sh` | Builds one fully static Linux `post` (`x86_64` or `aarch64`, musl via the Static Linux SDK), packs `post` and a `postd` symlink into `post-<version>-linux-<arch>.tar.gz`, and uploads that. A local run also adds its sha256 to the release notes. Needs a swift.org Swift 6.4 toolchain (not Xcode's) and a signed-in `gh`. The workflow runs it with `POST_SKIP_NOTES=1`; there is no release-Mac fallback. |
+| `release-notes.sh` | Downloads the macOS zip and both Linux tarballs that are already on the release and writes every SHA-256 line into the release notes in one edit. The workflow runs this after the archive jobs, so they never edit the notes at the same time. |
 | `release-homebrew.sh` | Waits for the macOS zip and both Linux tarballs on the release (up to 45 minutes), then writes `Formula/post.rb` in Cocoanetics/homebrew-tap from [`homebrew/post.rb.template`](homebrew/post.rb.template), with `on_macos` and `on_linux` blocks pointed at those archives and their sha256. Needs a signed-in `gh`. |
 | `release-clawhub.sh` | Publishes `Skills/post` to ClawHub as `post` at Post's version, with the release notes as changelog. Needs a signed-in `clawhub`. |
 
@@ -94,8 +95,8 @@ built that way does not run unchanged on Debian 12 or Ubuntu 24.04.
 
 The same shape — a resolve job, a signing job in an environment, Linux jobs
 with no access to those secrets, `actions/attest-build-provenance` before
-upload, a retrying sha256 line in the release notes, and a formula with
-`on_macos` / `on_linux` / `on_arm` / `on_intel` — is what SwiftText,
+upload, one later job that writes every sha256 line in a single notes edit,
+and a formula with `on_macos` / `on_linux` / `on_arm` / `on_intel` — is what SwiftText,
 SwiftElevenLabs and SwiftTimeline can copy when they ship Linux builds
 through the tap. The asset names are `<tool>-<version>-linux-x86_64.tar.gz`
 and `<tool>-<version>-linux-aarch64.tar.gz`.
@@ -120,7 +121,8 @@ Its settings, all optional:
 | `NOTARY_PROFILE` | `post-notary` | The `notarytool` keychain profile. |
 | `NOTARY_KEY`, `NOTARY_KEY_ID`, `NOTARY_ISSUER` | — | An App Store Connect API key (path to the `.p8`, key ID, issuer ID) to notarize with instead of the keychain profile. |
 | `FORCE` | `0` | `1` replaces a zip the release already has. |
-| `POST_STAGE` | `all` | `build` stops after the zip (and notarization), writing `zip=` and `sha256=` to `$GITHUB_OUTPUT` when set; `upload` uploads `POST_ZIP` and adds its sha256 to the notes without building. |
+| `POST_STAGE` | `all` | `build` stops after the zip (and notarization), writing `zip=` and `sha256=` to `$GITHUB_OUTPUT` when set; `upload` uploads `POST_ZIP` without building. A local upload also adds its sha256 to the notes. |
+| `POST_SKIP_NOTES` | `0` | `1` uploads without editing the release notes. The workflow sets this; `release-notes.sh` writes every checksum afterwards. |
 | `POST_ZIP` | — | For `POST_STAGE=upload`: the zip to upload, named `post-<version>-macos.zip`. |
 
 ## Signing in GitHub Actions
@@ -141,8 +143,8 @@ release Mac doesn't have to be awake for it. That job:
    and zip as on the Mac, notarized too when an App Store Connect API key is
    configured, but no upload yet;
 4. attests the zip's build provenance with `actions/attest-build-provenance`;
-5. runs the script again with `POST_STAGE=upload` to upload that zip and add
-   its sha256 line to the release notes;
+5. runs the script again with `POST_STAGE=upload` and `POST_SKIP_NOTES=1` to
+   upload that zip without editing the release notes;
 6. deletes the temporary keychain, whether or not the job succeeded.
 
 Attesting before the upload means a failed attestation leaves nothing on the
@@ -160,10 +162,15 @@ Each Linux job builds inside `swift:6.4.2-jammy` (the image CI already uses)
 with the Static Linux SDK, on `ubuntu-24.04` for x86_64 and `ubuntu-24.04-arm`
 for aarch64. It checks that `file` reports a static ELF, runs `post --version`
 in plain `ubuntu:24.04` and `debian:12` containers, attests the tarball, then
-uploads it and appends its sha256 to the release notes. The three jobs edit
-those notes at the same time; the note update re-reads and retries so one
-job's line is not dropped by another's. An archive already on the release is
-not rebuilt and not attested, same as the zip.
+uploads it and does not edit the release notes. An archive already on the
+release is not rebuilt and not attested, same as the zip.
+
+After those jobs finish, `release-notes.sh` downloads each archive that was
+uploaded and writes every SHA-256 line in one edit. A checksum another job
+already verified can still be removed by a later write of a stale body, so
+the archive jobs do not edit the notes themselves. When the macOS job
+succeeded, the zip has to be on the release; when both Linux jobs succeeded,
+both tarballs do. An archive whose job failed is left out.
 
 None of the jobs write to the Homebrew tap: `release-homebrew.sh` still does
 that from the release Mac, after waiting for the zip and both tarballs.

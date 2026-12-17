@@ -24,41 +24,81 @@ sha256_file() {
     fi
 }
 
-# Adds "SHA-256 of `<asset>`: `<sha>`" to the release notes, replacing an older
-# line for that same asset. The macOS and Linux jobs edit the notes at the same
-# time, so this re-reads after writing and retries when a concurrent edit
-# dropped the line.
-# usage: note_release_sha repo tag asset sha
-note_release_sha() {
-    local repo="$1" tag="$2" asset="$3" sha="$4"
-    # A second name in the same `local` is expanded before the first is set.
-    local marker="SHA-256 of \`$asset\`:"
-    local line="$marker \`$sha\`"
+# Writes every "SHA-256 of `<asset>`: `<sha>`" line in one release-note edit.
+# A read-after-write check cannot keep two concurrent editors honest: each can
+# verify its own line and still have the other replace the body afterwards.
+# Callers that run in parallel must not use this. The release workflow has one
+# notes job, which passes every archive in a single call.
+# usage: note_release_shas repo tag asset sha [asset sha...]
+note_release_shas() {
+    local repo="$1" tag="$2"
+    shift 2
+    if (( $# == 0 || $# % 2 != 0 )); then
+        echo "usage: note_release_shas repo tag asset sha [asset sha...]" >&2
+        return 64
+    fi
+    local -a markers=() lines=()
+    local asset sha marker line
+    while (( $# )); do
+        asset="$1"
+        sha="$2"
+        shift 2
+        marker="SHA-256 of \`$asset\`:"
+        line="$marker \`$sha\`"
+        markers+=("$marker")
+        lines+=("$line")
+    done
     if [[ "$DRY_RUN" == 1 ]]; then
-        echo "[dry run] would add $line to $repo release $tag notes"
+        local dry
+        for dry in "${lines[@]}"; do
+            echo "[dry run] would add $dry to $repo release $tag notes"
+        done
         return 0
     fi
-    local attempt body notes pause
+    local attempt body notes marker_line checksum_line missing
     for attempt in 1 2 3 4 5; do
         # `.body // ""` so a release with no notes (JSON null) is not written back as the word "null".
         body=$(gh release view "$tag" -R "$repo" --json body --jq '.body // ""')
-        if grep -qxF "$line" <<<"$body"; then
-            echo "Release notes already record $line"
+        missing=0
+        for checksum_line in "${lines[@]}"; do
+            grep -qxF "$checksum_line" <<<"$body" || missing=1
+        done
+        if [[ "$missing" -eq 0 ]]; then
+            printf 'Release notes already record %s\n' "${lines[@]}"
             return 0
         fi
-        notes=$(grep -vF "$marker" <<<"$body" || [[ $? -eq 1 ]])
-        printf '%s\n\n%s\n' "$notes" "$line" | gh release edit "$tag" -R "$repo" --notes-file -
+        notes="$body"
+        for marker_line in "${markers[@]}"; do
+            notes=$(grep -vF "$marker_line" <<<"$notes" || [[ $? -eq 1 ]])
+        done
+        {
+            if [[ -n "$notes" ]]; then
+                printf '%s\n\n' "$notes"
+            fi
+            printf '%s\n' "${lines[@]}"
+        } | gh release edit "$tag" -R "$repo" --notes-file -
         body=$(gh release view "$tag" -R "$repo" --json body --jq '.body // ""')
-        if grep -qxF "$line" <<<"$body"; then
-            echo "Noted $line"
+        missing=0
+        for checksum_line in "${lines[@]}"; do
+            if ! grep -qxF "$checksum_line" <<<"$body"; then
+                missing=1
+            fi
+        done
+        if [[ "$missing" -eq 0 ]]; then
+            printf 'Noted %s\n' "${lines[@]}"
             return 0
         fi
-        # Spread retries so two writers don't keep replacing each other in step.
-        pause=$((attempt + $(cksum <<<"$asset" | awk '{print $1 % 3}')))
-        sleep "$pause"
+        sleep "$attempt"
     done
-    echo "could not keep the sha256 of $asset in the $tag release notes" >&2
+    echo "could not keep the checksums in the $tag release notes" >&2
     return 1
+}
+
+# Adds one checksum line. For a single local upload. Parallel jobs must call
+# note_release_shas once, with every asset, instead of calling this together.
+# usage: note_release_sha repo tag asset sha
+note_release_sha() {
+    note_release_shas "$1" "$2" "$3" "$4"
 }
 
 # Current tip of a branch (commit OID).

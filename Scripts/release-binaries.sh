@@ -35,9 +35,11 @@
 #   POST_STAGE          all (default): build, then upload. build: build, sign,
 #                       verify, zip and notarize, write zip= and sha256= to
 #                       $GITHUB_OUTPUT when that is set, and stop before the
-#                       upload. upload: upload POST_ZIP and add its sha256 to the
-#                       notes, building nothing. The workflow attests the zip
-#                       between the two.
+#                       upload. upload: upload POST_ZIP, building nothing. The
+#                       workflow attests the zip between the two.
+#   POST_SKIP_NOTES=1   Upload without editing the release notes. The workflow
+#                       sets this; Scripts/release-notes.sh writes every
+#                       checksum afterwards, in one edit.
 #   POST_ZIP            For POST_STAGE=upload: the zip to upload, named
 #                       post-<version>-macos.zip.
 
@@ -62,10 +64,11 @@ case "$STAGE" in
     *) fail "POST_STAGE must be all, build or upload, not '$STAGE'." ;;
 esac
 
-# Uploads $ZIP to the release and notes $SHA in the release notes.
+# Uploads $ZIP to the release. A local run also notes $SHA. The workflow sets
+# POST_SKIP_NOTES=1 and lets the single notes job write every checksum at once.
 upload_zip() {
     if [[ "$DRY_RUN" == 1 ]]; then
-        echo "[dry run] would upload $ZIP_NAME to $REPO release $TAG and add its sha256 to the notes"
+        echo "[dry run] would upload $ZIP_NAME to $REPO release $TAG"
         return 0
     fi
     # Without --clobber, GitHub refuses a second asset of the same name, so if
@@ -82,8 +85,10 @@ upload_zip() {
         fail "could not upload $ZIP_NAME to $TAG"
     fi
 
-    # note_release_sha re-reads the notes and retries, because the Linux jobs
-    # append their own sha256 lines at the same time.
+    if [[ "${POST_SKIP_NOTES:-0}" == 1 ]]; then
+        echo "Uploaded $ZIP_NAME to $TAG ($SHA); checksums are recorded by the notes job"
+        return 0
+    fi
     note_release_sha "$REPO" "$TAG" "$ZIP_NAME" "$SHA"
     echo "Uploaded $ZIP_NAME to $TAG ($SHA)"
 }
