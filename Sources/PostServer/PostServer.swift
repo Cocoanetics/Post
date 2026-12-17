@@ -1,3 +1,10 @@
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Musl)
+import Musl
+#endif
 import Foundation
 import Logging
 import SwiftMCP
@@ -1702,10 +1709,120 @@ public actor PostServer {
 
     /// Expands a glob pattern (e.g. `~/docs/*.pdf`) into matching file paths.
     private static func expandGlob(_ pattern: String) -> [String] {
+        #if canImport(Musl)
+        // musl's glob(3) has neither GLOB_TILDE nor GLOB_BRACE. Brace expansion
+        // runs first, then each result gets GLOB_TILDE's `~` and `~user` rules.
+        return Array(Set(expandBraces(pattern).flatMap { globMatches(expandTilde($0), flags: 0) })).sorted()
+        #else
+        return globMatches(pattern, flags: GLOB_TILDE | GLOB_BRACE)
+        #endif
+    }
+
+    /// A leading `~` or `~user`, the way glob(3) `GLOB_TILDE` expands them.
+    /// `~` and `~/` use `$HOME` when it is set, otherwise the current user's
+    /// home. `~user` uses the password database. An unknown user is left as written.
+    static func expandTilde(_ pattern: String) -> String {
+        guard pattern.hasPrefix("~") else { return pattern }
+        let rest = pattern.dropFirst()
+        let slash = rest.firstIndex(of: "/") ?? rest.endIndex
+        let user = rest[..<slash]
+        let suffix = rest[slash...]
+        let home: String
+        if user.isEmpty {
+            home = currentHomeDirectory()
+        } else if let directory = homeDirectory(forUsername: String(user)) {
+            home = directory
+        } else {
+            return pattern
+        }
+        return trimmedHomeDirectory(home) + suffix
+    }
+
+    private static func currentHomeDirectory() -> String {
+        if let home = ProcessInfo.processInfo.environment["HOME"], !home.isEmpty {
+            return home
+        }
+        return NSHomeDirectory()
+    }
+
+    /// Drops one trailing slash so `~user` + `/docs` does not become `//docs`.
+    /// `/` itself stays `/`.
+    private static func trimmedHomeDirectory(_ home: String) -> String {
+        guard home.count > 1, home.hasSuffix("/") else { return home }
+        return String(home.dropLast())
+    }
+
+    /// Home directory of `username` from the password database, or nil when
+    /// that user does not exist. `getpwnam_r` is reentrant; the returned
+    /// string is a copy, so the lookup buffer can be freed.
+    private static func homeDirectory(forUsername username: String) -> String? {
+        username.withCString { name in
+            var bufSize = 16_384
+            // Darwin imports this name as Int32. Glibc and Musl import it as
+            // Int, while sysconf takes Int32 on every platform.
+            let suggested = sysconf(CInt(_SC_GETPW_R_SIZE_MAX))
+            if suggested > 0 {
+                bufSize = Int(suggested)
+            }
+            for _ in 0..<4 {
+                let buffer = UnsafeMutablePointer<CChar>.allocate(capacity: bufSize)
+                defer { buffer.deallocate() }
+                var pwd = passwd()
+                var result: UnsafeMutablePointer<passwd>?
+                let status = getpwnam_r(name, &pwd, buffer, bufSize, &result)
+                if status == ERANGE {
+                    bufSize *= 2
+                    continue
+                }
+                guard status == 0, let result, let dir = result.pointee.pw_dir else {
+                    return nil
+                }
+                let home = String(cString: dir)
+                return home.isEmpty ? nil : home
+            }
+            return nil
+        }
+    }
+
+    /// `a{b,c}d` → `abd`, `acd`; nested and repeated groups expand recursively.
+    /// Used on musl, whose glob(3) has no GLOB_BRACE.
+    static func expandBraces(_ pattern: String) -> [String] {
+        let chars = Array(pattern)
+        guard let open = chars.firstIndex(of: "{") else { return [pattern] }
+        var depth = 0
+        var commas: [Int] = []
+        var close: Int?
+        for i in open..<chars.count {
+            switch chars[i] {
+            case "{": depth += 1
+            case "}":
+                depth -= 1
+                if depth == 0 { close = i }
+            case "," where depth == 1: commas.append(i)
+            default: break
+            }
+            if close != nil { break }
+        }
+        guard let close, !commas.isEmpty else {
+            // An unmatched or comma-less group is literal; expand what follows it.
+            let head = String(chars[...open])
+            return expandBraces(String(chars[(open + 1)...])).map { head + $0 }
+        }
+        let prefix = String(chars[..<open])
+        let suffix = String(chars[(close + 1)...])
+        let bounds = [open] + commas + [close]
+        var results: [String] = []
+        for k in 0..<(bounds.count - 1) {
+            let option = String(chars[(bounds[k] + 1)..<bounds[k + 1]])
+            results += expandBraces(prefix + option + suffix)
+        }
+        return results
+    }
+
+    private static func globMatches(_ pattern: String, flags: Int32) -> [String] {
         var gt = glob_t()
         defer { globfree(&gt) }
 
-        let flags = GLOB_TILDE | GLOB_BRACE
         guard glob(pattern, flags, nil, &gt) == 0 else {
             return []
         }

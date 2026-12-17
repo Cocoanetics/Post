@@ -80,9 +80,12 @@ This needs a swift.org Swift 6.4 toolchain. The toolchain that comes with
 Xcode cannot use the Static Linux SDK; the script stops if it sees one. When
 the SDK is not installed yet, set `POST_STATIC_SDK_URL` and
 `POST_STATIC_SDK_CHECKSUM` to the bundle swift.org publishes for that
-toolchain (the workflow pins the Swift 6.4.2 bundle). `POST_STAGE=build`
-stops before the upload, the same way the macOS script does, so a caller can
-attest the tarball in between.
+toolchain (the workflow pins the Swift 6.4.2 bundle). A bundle for an
+older compiler already in the SDK directory does not count, and the
+build is pointed at only the bundle that matches `swiftCompilerTag`, so
+pkg-config and `swift build --swift-sdk` use the same sysroot.
+`POST_STAGE=build` stops before the upload, the same way the macOS script
+does, so a caller can attest the tarball in between.
 
 `swift-dotenv` 2.1.0, used only by SwiftMail's demo CLIs, imports Glibc
 unconditionally and does not compile for musl. The release build is

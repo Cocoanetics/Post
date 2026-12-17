@@ -19,7 +19,10 @@
 # Environment:
 #   POST_LINUX_ARCH     x86_64 or aarch64. Required.
 #   POST_SWIFT_SDK      Swift SDK id (default <arch>-swift-linux-musl).
-#   POST_STATIC_SDK_URL Bundle URL, used when that SDK is not installed yet.
+#   POST_STATIC_SDK_URL Bundle URL, used when the SDK for this compiler is not
+#                       installed yet. The archive name has to be this
+#                       compiler's Static Linux SDK (swift-<tag>_static-linux-…).
+#                       An older bundle in the same directory does not count.
 #   POST_STATIC_SDK_CHECKSUM
 #                       sha256 of that bundle. Required together with the URL.
 #   POST_SWIFT_SDKS_PATH  Directory swift sdk install / swift build should use.
@@ -157,19 +160,129 @@ fi
 
 sdk_args=()
 [[ -n "${POST_SWIFT_SDKS_PATH:-}" ]] && sdk_args+=(--swift-sdks-path "$POST_SWIFT_SDKS_PATH")
-if ! swift sdk list ${sdk_args[@]+"${sdk_args[@]}"} 2>/dev/null | grep -F "$SDK" >/dev/null; then
+# `swift sdk list` prints artifact ids (swift-6.4.2-RELEASE_static-linux-0.1.0),
+# not the target triples `--swift-sdk` accepts (x86_64-swift-linux-musl). The
+# Static Linux SDK is locked to the compiler, so an older bundle whose name
+# merely contains `_static-linux-` does not count: `swift build --swift-sdk`
+# would use it, or refuse to choose, instead of the bundle this compiler needs.
+compiler_tag=$(swiftc -print-target-info 2>/dev/null | sed -n 's/.*"swiftCompilerTag"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
+if [[ -z "$compiler_tag" ]]; then
+    compiler_tag=$(printf '%s\n' "$swift_version_out" | sed -n 's/.*(\(swift-[^)]*\)).*/\1/p')
+fi
+[[ -n "$compiler_tag" ]] || fail "could not read this compiler's swiftCompilerTag from \`swiftc -print-target-info\`."
+
+# Artifact id `swift sdk list` prints for a Static Linux SDK archive URL.
+bundle_id_from_url() {
+    local base
+    base=$(basename -- "$1")
+    base=${base%.tar.gz}
+    base=${base%.tgz}
+    base=${base%.zip}
+    base=${base%.artifactbundle}
+    printf '%s' "$base"
+}
+
+WANTED_SDK_ID=""
+if [[ "$SDK" == *-swift-linux-musl && -n "${POST_STATIC_SDK_URL:-}" ]]; then
+    WANTED_SDK_ID=$(bundle_id_from_url "$POST_STATIC_SDK_URL")
+    [[ "$WANTED_SDK_ID" == "${compiler_tag}_static-linux-"* ]] \
+        || fail "POST_STATIC_SDK_URL is '$WANTED_SDK_ID', which is not the Static Linux SDK for this compiler ($compiler_tag)."
+fi
+
+sdk_installed() {
+    local installed line
+    local -a matches=()
+    installed=$(swift sdk list ${sdk_args[@]+"${sdk_args[@]}"} 2>/dev/null) || return 1
+    if [[ -n "${WANTED_SDK_ID:-}" ]]; then
+        if grep -qxF "$WANTED_SDK_ID" <<<"$installed"; then
+            return 0
+        fi
+        return 1
+    fi
+    if [[ "$SDK" != *-swift-linux-musl ]]; then
+        if grep -qxF "$SDK" <<<"$installed"; then
+            return 0
+        fi
+        return 1
+    fi
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        [[ "$line" == "${compiler_tag}_static-linux-"* ]] && matches+=("$line")
+    done <<< "$installed"
+    if [[ ${#matches[@]} -eq 0 ]]; then
+        return 1
+    fi
+    if [[ ${#matches[@]} -gt 1 ]]; then
+        fail "more than one Static Linux SDK matches this compiler ($compiler_tag): ${matches[*]}. Set POST_STATIC_SDK_URL to the bundle this release should use."
+    fi
+    WANTED_SDK_ID=${matches[0]}
+    return 0
+}
+if ! sdk_installed; then
     [[ -n "${POST_STATIC_SDK_URL:-}" && -n "${POST_STATIC_SDK_CHECKSUM:-}" ]] \
         || fail "Swift SDK $SDK is not installed. Set POST_STATIC_SDK_URL and POST_STATIC_SDK_CHECKSUM (see Scripts/README.md), or install it with \`swift sdk install\`."
     swift sdk install ${sdk_args[@]+"${sdk_args[@]}"} "$POST_STATIC_SDK_URL" --checksum "$POST_STATIC_SDK_CHECKSUM"
 fi
-swift sdk list ${sdk_args[@]+"${sdk_args[@]}"} | grep -F "$SDK" >/dev/null \
-    || fail "Swift SDK $SDK is still not available after install."
+sdk_installed || fail "Swift SDK $SDK is still not available after install."
+
+# XMLKit finds libxml2 through pkg-config. Unpointed, that answers with the
+# build host's glibc headers (/usr/include/libxml2, built with ICU), which the
+# musl cross build cannot use. The Static Linux SDK ships its own libxml2; its
+# .pc file names the prefix it was built at, so write a copy with the SDK's
+# real path and put only that directory on PKG_CONFIG_PATH.
+if [[ "$SDK" == *-swift-linux-musl ]]; then
+    sdk_roots=${POST_SWIFT_SDKS_PATH:-$HOME/.swiftpm/swift-sdks}
+    [[ -d "$sdk_roots" ]] || fail "Swift SDK directory $sdk_roots does not exist."
+    sdk_roots=$(cd "$sdk_roots" && pwd)
+    [[ -n "${WANTED_SDK_ID:-}" ]] || fail "no Static Linux SDK was selected for $compiler_tag."
+    if [[ -d "$sdk_roots/${WANTED_SDK_ID}.artifactbundle" ]]; then
+        bundle_dir="$sdk_roots/${WANTED_SDK_ID}.artifactbundle"
+    elif [[ -d "$sdk_roots/$WANTED_SDK_ID" ]]; then
+        bundle_dir="$sdk_roots/$WANTED_SDK_ID"
+    else
+        fail "Swift SDK $WANTED_SDK_ID is listed but its bundle is not under $sdk_roots."
+    fi
+    # Read every match. `find | head -1` under `set -o pipefail` is SIGPIPE
+    # (status 141) when find still has another path to write, and when the
+    # pipe happens to drain first, head keeps whichever directory readdir
+    # returned. Either way the sysroot can be a different bundle from the
+    # one `swift build --swift-sdk` compiles against.
+    sysroots=()
+    while IFS= read -r path || [[ -n "$path" ]]; do
+        [[ -n "$path" ]] && sysroots+=("$path")
+    done < <(find "$bundle_dir" -maxdepth 6 -type d -path "*musl*.sdk/${SDK%%-*}" 2>/dev/null)
+    if [[ ${#sysroots[@]} -ne 1 ]]; then
+        listed="none"
+        if [[ ${#sysroots[@]} -gt 0 ]]; then
+            listed="${sysroots[*]}"
+        fi
+        fail "expected one ${SDK%%-*} musl sysroot in $bundle_dir, found ${#sysroots[@]}: $listed."
+    fi
+    sysroot=${sysroots[0]}
+    [[ -f "$sysroot/usr/lib/pkgconfig/libxml-2.0.pc" ]] \
+        || fail "the Static Linux SDK $WANTED_SDK_ID has no libxml-2.0.pc in $sysroot."
+    pc_dir="$SCRATCH/pkgconfig-${SDK%%-*}"
+    mkdir -p "$pc_dir"
+    sed "s|^prefix=.*|prefix=$sysroot/usr|" "$sysroot/usr/lib/pkgconfig/libxml-2.0.pc" >"$pc_dir/libxml-2.0.pc"
+    export PKG_CONFIG_PATH="$pc_dir"
+    export PKG_CONFIG_LIBDIR="$pc_dir"
+    # Two installed bundles both provide x86_64-swift-linux-musl. Swift 6.4
+    # then errors (older SwiftPM picked one of them). A directory that
+    # contains only the selected bundle keeps `--swift-sdk <triple>` unique.
+    selected_sdks="${SCRATCH}.swift-sdks"
+    rm -rf "$selected_sdks"
+    mkdir -p "$selected_sdks"
+    ln -s "$bundle_dir" "$selected_sdks/$(basename "$bundle_dir")"
+fi
 
 # `--product post` builds the CLI and the library it links, not SwiftMail's
 # demo executables. Those demos depend on swift-dotenv, which imports Glibc
 # unconditionally and does not compile for musl.
 build=(swift build -c release --product post --package-path "$ROOT" --scratch-path "$SCRATCH" --swift-sdk "$SDK")
-[[ -n "${POST_SWIFT_SDKS_PATH:-}" ]] && build+=(--swift-sdks-path "$POST_SWIFT_SDKS_PATH")
+if [[ -n "${selected_sdks:-}" ]]; then
+    build+=(--swift-sdks-path "$selected_sdks")
+elif [[ -n "${POST_SWIFT_SDKS_PATH:-}" ]]; then
+    build+=(--swift-sdks-path "$POST_SWIFT_SDKS_PATH")
+fi
 [[ -n "${POST_CACHE_PATH:-}" ]] && build+=(--cache-path "$POST_CACHE_PATH")
 "${build[@]}"
 bin_dir=$("${build[@]}" --show-bin-path)
