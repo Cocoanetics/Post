@@ -455,6 +455,53 @@ final class CredentialImportTests: XCTestCase {
         XCTAssertTrue(try String(contentsOf: daemon.configurationFile, encoding: .utf8).contains("work-smtp-secret"))
     }
 
+    func testStoredSMTPLoginOnAnotherPortOrModeIsAConflict() async throws {
+        // The file's SMTP login (587, starttls) is the one in use; dropping its password must not
+        // switch sending to another port or connection mode, even with the same password.
+        let variants: [(port: Int, security: ConnectionSecurity?, label: String)] = [
+            (465, .tls, "another port"),
+            (465, nil, "another port, mode from the port"),
+            (587, .tls, "another mode on the same port"),
+        ]
+        for variant in variants {
+            let secrets = InMemorySecretStore()
+            try CredentialStore(store: secrets).store(
+                id: "work", host: "smtp.work.invalid", port: variant.port, username: "me@work",
+                password: "work-smtp-secret", type: .smtp, security: variant.security)
+            let daemon = try await startDaemon(secrets: secrets)
+            let original = try Data(contentsOf: daemon.configurationFile)
+            let (proxy, client) = try await socketClient(daemon)
+
+            let report = try await client.importCredentials(server: "work", keepConfig: false)
+            await proxy.disconnect()
+            let work = try XCTUnwrap(report.servers.first)
+            XCTAssertEqual(work.outcome, "conflict", variant.label)
+            XCTAssertTrue(work.conflicts.first?.contains("port 587 (starttls)") == true, "\(variant.label): \(work.conflicts)")
+            XCTAssertEqual(try Data(contentsOf: daemon.configurationFile), original, variant.label)
+            XCTAssertNil(try CredentialStore(store: secrets).fullCredentials(forLabel: "work", type: .imap), variant.label)
+        }
+    }
+
+    func testStoredSMTPLoginWithTheSameEffectiveModeCountsAsStored() async throws {
+        // Stored without a mode on 587 means STARTTLS, which is what the file says explicitly.
+        let secrets = InMemorySecretStore()
+        try CredentialStore(store: secrets).store(
+            id: "work", host: "smtp.work.invalid", port: 587, username: "me@work",
+            password: "work-smtp-secret", type: .smtp, security: nil)
+        let daemon = try await startDaemon(secrets: secrets)
+        let (proxy, client) = try await socketClient(daemon)
+        defer { Task { await proxy.disconnect() } }
+
+        let report = try await client.importCredentials(server: "work", keepConfig: false)
+        let work = try XCTUnwrap(report.servers.first)
+        XCTAssertEqual(work.outcome, "moved")
+        XCTAssertEqual(work.moved, ["imap"])
+        XCTAssertEqual(work.alreadyStored, ["smtp"])
+        let sending = try await daemon.server.connectionManager.resolveSMTPCredentials(forServer: "work")
+        XCTAssertEqual(sending.port, 587)
+        XCTAssertEqual(sending.effectiveSecurity(isSMTP: true), .starttls)
+    }
+
     // MARK: - Who may import
 
     func testImportIsRefusedToCallersOutsideTheSocket() async throws {

@@ -12,7 +12,10 @@ extension PostServer {
     /// A login the secret store already holds for a server, without its secret.
     private struct StoredLogin {
         let host: String
+        let port: Int
         let username: String
+        /// The stored connection mode; nil means it follows the port.
+        let security: ConnectionSecurity?
         /// The password of a password login; nil for an OAuth authorization.
         let password: String?
     }
@@ -167,20 +170,31 @@ extension PostServer {
         switch proto {
         case .imap:
             if let entry = try credentialStore.oauthCredentials(forLabel: id, type: .imap) {
-                return StoredLogin(host: entry.credential.host, username: entry.oauth.email, password: nil)
+                return StoredLogin(
+                    host: entry.credential.host, port: entry.credential.port, username: entry.oauth.email,
+                    security: nil, password: nil)
             }
             if let entry = try credentialStore.fullCredentials(forLabel: id, type: .imap) {
-                return StoredLogin(host: entry.credential.host, username: entry.credential.username, password: entry.password)
+                return StoredLogin(
+                    host: entry.credential.host, port: entry.credential.port, username: entry.credential.username,
+                    security: entry.credential.security, password: entry.password)
             }
         case .smtp:
+            // The same order and values as `IMAPConnectionManager.resolveSMTPCredentials`.
             if let entry = try credentialStore.oauthCredentials(forLabel: id, type: .smtp) {
-                return StoredLogin(host: entry.credential.host, username: entry.oauth.email, password: nil)
+                return StoredLogin(
+                    host: entry.credential.host, port: entry.credential.port, username: entry.oauth.email,
+                    security: nil, password: nil)
             }
             if let entry = try credentialStore.oauthCredentials(forLabel: id, type: .imap), let smtpHost = entry.oauth.smtpHost {
-                return StoredLogin(host: smtpHost, username: entry.oauth.email, password: nil)
+                return StoredLogin(
+                    host: smtpHost, port: entry.oauth.smtpPort ?? 465, username: entry.oauth.email,
+                    security: nil, password: nil)
             }
             if let entry = try credentialStore.fullCredentials(forLabel: id, type: .smtp) {
-                return StoredLogin(host: entry.credential.host, username: entry.credential.username, password: entry.password)
+                return StoredLogin(
+                    host: entry.credential.host, port: entry.credential.port, username: entry.credential.username,
+                    security: entry.credential.security, password: entry.password)
             }
         }
         return nil
@@ -188,9 +202,11 @@ extension PostServer {
 
     /// Why the file's login cannot simply be dropped in favour of the stored one, or nil if it can.
     ///
-    /// A different host or username is a conflict. For IMAP a different password is not: the
-    /// stored login wins, so the file's password was never used. For SMTP the file's login
-    /// is the one in use, so a stored password that differs from it is a conflict too.
+    /// A different host or username is a conflict. For IMAP a different password, port or
+    /// connection mode is not: the stored login wins, so the file's was never used. For SMTP the
+    /// file's login is the one in use, so a stored login that differs from it in port, effective
+    /// connection mode or password is a conflict too: dropping the file's password would switch
+    /// sending to it.
     private static func conflict(
         _ proto: CredentialProtocol, server id: String,
         file login: PostConfiguration.ServerConfiguration.Credentials, stored: StoredLogin,
@@ -201,11 +217,25 @@ extension PostServer {
         if !sameHost || !sameUser {
             return "\(proto.label): \(store) has \(stored.username) at \(stored.host), \(fileName) has \(login.username) at \(login.host)."
         }
-        if proto == .smtp, let storedPassword = stored.password, storedPassword != login.password {
+        guard proto == .smtp else {
+            return nil
+        }
+        let fix = """
+            To keep the file's login, run `post credential set --server \(id) --protocol smtp` (it takes the \
+            values and the password from the file), then import again.
+            """
+        let fileSecurity = login.security ?? .inferred(port: login.port, isSMTP: true)
+        let storedSecurity = stored.security ?? .inferred(port: stored.port, isSMTP: true)
+        if login.port != stored.port || fileSecurity != storedSecurity {
+            return """
+                SMTP: \(store) has \(stored.username) at \(stored.host):\(stored.port) (\(storedSecurity.rawValue)), \
+                \(fileName) has port \(login.port) (\(fileSecurity.rawValue)), which is the one used for sending. \(fix)
+                """
+        }
+        if let storedPassword = stored.password, storedPassword != login.password {
             return """
                 SMTP: \(store) has a different password for \(stored.username) at \(stored.host) than \(fileName), \
-                whose password is the one used for sending. To keep that one, run \
-                `post credential set --server \(id) --protocol smtp` (it takes the password from the file), then import again.
+                whose password is the one used for sending. \(fix)
                 """
         }
         return nil
