@@ -1,11 +1,15 @@
-# Builds the universal `post` binary for a release, signs it with the Developer
-# ID Application certificate, uploads post-<version>-macos.zip to the release
-# and attests its build provenance. The build, signing, checksum and upload all
-# happen in Scripts/release-binaries.sh, which the release Mac can also run as a
-# fallback; see Scripts/README.md.
+# Builds release binaries and attests them.
 #
-# The certificate lives in secrets of the `release` environment, which only
-# admits tags and waits for the maintainer's approval.
+# macOS: the universal `post` binary, signed with the Developer ID Application
+# certificate, uploaded as post-<version>-macos.zip. The build, signing,
+# checksum and upload happen in Scripts/release-binaries.sh, which the release
+# Mac can also run as a fallback. The certificate lives in secrets of the
+# `release` environment, which only admits tags and waits for approval.
+#
+# Linux: fully static musl binaries for x86_64 and aarch64, uploaded as
+# post-<version>-linux-<arch>.tar.gz. Those jobs do not use the `release`
+# environment, so they never see the signing secrets and do not wait for
+# approval. See Scripts/README.md.
 
 name: Release binaries
 
@@ -31,19 +35,16 @@ defaults:
     shell: bash # -eo pipefail
 
 jobs:
-  sign:
-    name: Build, sign and upload
+  resolve:
+    name: Resolve version
     if: github.repository == 'Cocoanetics/Post'
-    runs-on: xcode-27
-    environment: release
-    timeout-minutes: 60
-    permissions:
-      contents: write # upload the zip and add its sha256 to the release notes
-      id-token: write # sign the provenance attestation
-      attestations: write # store the provenance attestation
-
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
     steps:
       - name: Resolve version
+        id: version
         env:
           EVENT: ${{ github.event_name }}
           RELEASE_TAG: ${{ github.event.release.tag_name }}
@@ -64,14 +65,28 @@ jobs:
             echo "::error::Run this workflow from the tag $tag (gh workflow run release-binaries.yml --ref $tag -f version=${tag#v}), not from $REF_TYPE $REF_NAME"
             exit 1
           fi
-          {
-            echo "RELEASE_VERSION=${tag#v}"
-            echo "RELEASE_TAG=$tag"
-          } >>"$GITHUB_ENV"
+          echo "version=${tag#v}" >>"$GITHUB_OUTPUT"
+          echo "tag=$tag" >>"$GITHUB_OUTPUT"
 
+  sign:
+    name: Build, sign and upload
+    needs: resolve
+    if: github.repository == 'Cocoanetics/Post'
+    runs-on: xcode-27
+    environment: release
+    timeout-minutes: 60
+    permissions:
+      contents: write # upload the zip and add its sha256 to the release notes
+      id-token: write # sign the provenance attestation
+      attestations: write # store the provenance attestation
+    env:
+      RELEASE_VERSION: ${{ needs.resolve.outputs.version }}
+      RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+
+    steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
-          ref: ${{ env.RELEASE_TAG }}
+          ref: ${{ needs.resolve.outputs.tag }}
           fetch-tags: true
           persist-credentials: false
 
@@ -177,3 +192,126 @@ jobs:
             security delete-keychain "$POST_SIGN_KEYCHAIN"
           fi
           rm -f "$RUNNER_TEMP/developer-id.p12" "$RUNNER_TEMP/notary-key.p8"
+
+  # No `environment:` here on purpose. The signing secrets and the approval
+  # gate belong to the `release` environment, and only the macOS job above
+  # uses it. These permissions let the job upload the tarball and attest it;
+  # they do not reveal environment secrets.
+  linux:
+    name: Linux ${{ matrix.arch }}
+    needs: resolve
+    if: github.repository == 'Cocoanetics/Post'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            sdk: x86_64-swift-linux-musl
+            runner: ubuntu-24.04
+          - arch: aarch64
+            sdk: aarch64-swift-linux-musl
+            runner: ubuntu-24.04-arm
+    permissions:
+      contents: write # upload the tarball and add its sha256 to the release notes
+      id-token: write # sign the provenance attestation
+      attestations: write # store the provenance attestation
+    env:
+      RELEASE_VERSION: ${{ needs.resolve.outputs.version }}
+      RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+      POST_LINUX_ARCH: ${{ matrix.arch }}
+      POST_SWIFT_SDK: ${{ matrix.sdk }}
+      # Checksum is the one swift.org prints for the Swift 6.4.2 Static Linux SDK
+      # (the same toolchain as the swift:6.4.2-jammy image CI builds with).
+      POST_STATIC_SDK_URL: https://download.swift.org/swift-6.4.2-release/static-sdk/swift-6.4.2-RELEASE/swift-6.4.2-RELEASE_static-linux-0.1.0.artifactbundle.tar.gz
+      POST_STATIC_SDK_CHECKSUM: 3786b179936d9cc9e266dd506bd1654176358d7b25288e243359f4d17cc4dc5a
+
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ needs.resolve.outputs.tag }}
+          fetch-tags: true
+          persist-credentials: false
+
+      # Same rule as the macOS job: an archive already on the release (a re-run,
+      # or a local release-linux.sh) is not rebuilt and not attested.
+      - name: Stop if the release already has this tarball
+        id: present
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          name="post-${RELEASE_VERSION}-linux-${POST_LINUX_ARCH}.tar.gz"
+          names=$(gh release view "$RELEASE_TAG" -R Cocoanetics/Post --json assets --jq '.assets[].name')
+          if grep -qxF "$name" <<<"$names"; then
+            echo "present=true" >>"$GITHUB_OUTPUT"
+            echo "Release $RELEASE_TAG already has $name"
+          else
+            echo "present=false" >>"$GITHUB_OUTPUT"
+          fi
+
+      # The official image is the swift.org 6.4.2 toolchain (Xcode's cannot use
+      # the Static Linux SDK). The tarball is written onto the runner temp mount
+      # so the host can attest and upload it; the container has no `gh`.
+      - name: Build static binary
+        id: build
+        if: steps.present.outputs.present != 'true'
+        run: |
+          tarball="$RUNNER_TEMP/post-${RELEASE_VERSION}-linux-${POST_LINUX_ARCH}.tar.gz"
+          docker run --rm --entrypoint bash \
+            -v "$GITHUB_WORKSPACE:/src" \
+            -v "$RUNNER_TEMP:/runner-temp" \
+            -w /src \
+            -e HOME=/runner-temp/home \
+            -e POST_STAGE=build \
+            -e POST_SKIP_RELEASE_CHECK=1 \
+            -e "POST_LINUX_ARCH=$POST_LINUX_ARCH" \
+            -e "POST_SWIFT_SDK=$POST_SWIFT_SDK" \
+            -e "POST_STATIC_SDK_URL=$POST_STATIC_SDK_URL" \
+            -e "POST_STATIC_SDK_CHECKSUM=$POST_STATIC_SDK_CHECKSUM" \
+            -e POST_BUILD_DIR=/runner-temp/build \
+            -e POST_DIST=/runner-temp \
+            -e POST_SWIFT_SDKS_PATH=/runner-temp/sdks \
+            -e POST_CACHE_PATH=/runner-temp/cache \
+            swift:6.4.2-jammy \
+            Scripts/release-linux.sh "$RELEASE_VERSION"
+          [[ -f "$tarball" ]]
+          sha=$(sha256sum "$tarball" | awk '{print $1}')
+          echo "tarball=$tarball" >>"$GITHUB_OUTPUT"
+          echo "sha256=$sha" >>"$GITHUB_OUTPUT"
+
+      # A static musl binary has no Swift runtime and no glibc requirement, so a
+      # plain distro image can run it. Each job builds its own architecture, so
+      # the arm runner executes the aarch64 binary without QEMU.
+      - name: Run in plain containers
+        if: steps.build.outputs.tarball != ''
+        run: |
+          work="$RUNNER_TEMP/smoke"
+          rm -rf "$work"
+          mkdir -p "$work"
+          tar -xzf "${{ steps.build.outputs.tarball }}" -C "$work"
+          file "$work/post" | tee "$RUNNER_TEMP/post.file"
+          grep -q 'statically linked' "$RUNNER_TEMP/post.file"
+          [[ -L "$work/postd" && "$(readlink "$work/postd")" == post ]]
+          for image in ubuntu:24.04 debian:12; do
+            got=$(docker run --rm -v "$work/post:/post:ro" "$image" /post --version | tr -d '\r')
+            if [[ "$got" != "$RELEASE_VERSION" ]]; then
+              echo "::error::$image: post --version printed '$got', expected '$RELEASE_VERSION'"
+              exit 1
+            fi
+            echo "$image: $got"
+          done
+
+      - name: Attest build provenance
+        if: steps.build.outputs.tarball != ''
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: ${{ steps.build.outputs.tarball }}
+
+      - name: Upload
+        if: steps.build.outputs.tarball != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          POST_STAGE: upload
+          POST_TARBALL: ${{ steps.build.outputs.tarball }}
+        run: Scripts/release-linux.sh "$RELEASE_VERSION"
