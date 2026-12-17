@@ -141,10 +141,16 @@ jobs:
             echo "Notarization skipped: no App Store Connect API key in the release environment."
           fi
 
-      - name: Build, sign and upload
+      # Build, attest, and only then upload: a failed attestation leaves nothing
+      # on the release, so a rerun builds and attests again. When the release
+      # already has the zip (say, from a local fallback run), the build step
+      # stops without outputs and attest and upload are skipped, so a zip built
+      # elsewhere is never attested as built here.
+      - name: Build and sign
         id: build
         env:
           GH_TOKEN: ${{ github.token }}
+          POST_STAGE: build
           POST_BUILD_DIR: ${{ runner.temp }}/post-release
           NOTARY_KEY_ID: ${{ secrets.ASC_KEY_ID }}
           NOTARY_ISSUER: ${{ secrets.ASC_ISSUER_ID }}
@@ -155,6 +161,14 @@ jobs:
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: ${{ steps.build.outputs.zip }}
+
+      - name: Upload
+        if: steps.build.outputs.zip != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          POST_STAGE: upload
+          POST_ZIP: ${{ steps.build.outputs.zip }}
+        run: Scripts/release-binaries.sh "$RELEASE_VERSION"
 
       - name: Delete the temporary keychain
         if: always()

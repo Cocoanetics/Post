@@ -63,6 +63,8 @@ Its settings, all optional:
 | `NOTARY_PROFILE` | `post-notary` | The `notarytool` keychain profile. |
 | `NOTARY_KEY`, `NOTARY_KEY_ID`, `NOTARY_ISSUER` | — | An App Store Connect API key (path to the `.p8`, key ID, issuer ID) to notarize with instead of the keychain profile. |
 | `FORCE` | `0` | `1` replaces a zip the release already has. |
+| `POST_STAGE` | `all` | `build` stops after the zip (and notarization), writing `zip=` and `sha256=` to `$GITHUB_OUTPUT` when set; `upload` uploads `POST_ZIP` and adds its sha256 to the notes without building. |
+| `POST_ZIP` | — | For `POST_STAGE=upload`: the zip to upload, named `post-<version>-macos.zip`. |
 
 ## Signing in GitHub Actions
 
@@ -73,11 +75,20 @@ published, so the release Mac doesn't have to be awake for it. The job:
 1. checks out the release tag and selects Xcode 27.1, like CI;
 2. imports the Developer ID certificate from the environment's secrets into a
    temporary keychain with a random password, which only `codesign` may use;
-3. runs `Scripts/release-binaries.sh <version>` with `POST_SIGN_KEYCHAIN` set to
-   that keychain: the same build, signing checks, zip, upload and sha256 line as
-   on the Mac, notarized too when an App Store Connect API key is configured;
+3. runs `Scripts/release-binaries.sh <version>` with `POST_STAGE=build` and
+   `POST_SIGN_KEYCHAIN` set to that keychain: the same build, signing checks
+   and zip as on the Mac, notarized too when an App Store Connect API key is
+   configured, but no upload yet;
 4. attests the zip's build provenance with `actions/attest-build-provenance`;
-5. deletes the temporary keychain, whether or not the job succeeded.
+5. runs the script again with `POST_STAGE=upload` to upload that zip and add
+   its sha256 line to the release notes;
+6. deletes the temporary keychain, whether or not the job succeeded.
+
+Attesting before the upload means a failed attestation leaves nothing on the
+release, and a rerun builds and attests again. If the release already has the
+zip (from a local fallback run, say), the build step stops there and the job
+neither attests nor uploads, so a zip built elsewhere is never attested as
+built by the workflow.
 
 It runs only in the `release` environment, whose secrets no other job sees.
 The workflow's token can read the repository; only this job may also write

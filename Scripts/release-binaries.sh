@@ -32,6 +32,14 @@
 #                       .p8), NOTARY_KEY_ID and NOTARY_ISSUER are set.
 #   FORCE=1             Rebuild and replace a zip the release already has.
 #   DRY_RUN=1           Build, sign, verify and zip, but write nothing to GitHub.
+#   POST_STAGE          all (default): build, then upload. build: build, sign,
+#                       verify, zip and notarize, write zip= and sha256= to
+#                       $GITHUB_OUTPUT when that is set, and stop before the
+#                       upload. upload: upload POST_ZIP and add its sha256 to the
+#                       notes, building nothing. The workflow attests the zip
+#                       between the two.
+#   POST_ZIP            For POST_STAGE=upload: the zip to upload, named
+#                       post-<version>-macos.zip.
 
 source "$(dirname "$0")/release-lib.sh"
 
@@ -47,6 +55,51 @@ KEYCHAIN="${POST_SIGN_KEYCHAIN:-}"
 ZIP_NAME="post-$VERSION-macos.zip"
 
 fail() { echo "error: $*" >&2; exit 1; }
+
+STAGE="${POST_STAGE:-all}"
+case "$STAGE" in
+    all | build | upload) ;;
+    *) fail "POST_STAGE must be all, build or upload, not '$STAGE'." ;;
+esac
+
+# Uploads $ZIP to the release and notes $SHA in the release notes.
+upload_zip() {
+    if [[ "$DRY_RUN" == 1 ]]; then
+        echo "[dry run] would upload $ZIP_NAME to $REPO release $TAG and add its sha256 to the notes"
+        return 0
+    fi
+    # Without --clobber, GitHub refuses a second asset of the same name, so if
+    # another run (the workflow, or the release Mac) uploaded the zip while this
+    # one was building, this upload fails and the release keeps the first zip and
+    # its sha256. Only FORCE=1 replaces it.
+    local upload_flags=()
+    [[ "$FORCE" == 1 ]] && upload_flags=(--clobber)
+    if ! gh release upload "$TAG" "$ZIP" -R "$REPO" ${upload_flags[@]+"${upload_flags[@]}"}; then
+        if grep -qxF "$ZIP_NAME" <<<"$(gh release view "$TAG" -R "$REPO" --json assets --jq '.assets[].name')"; then
+            echo "Another run uploaded $ZIP_NAME to $TAG first; keeping that one (FORCE=1 replaces it)"
+            return 0
+        fi
+        fail "could not upload $ZIP_NAME to $TAG"
+    fi
+
+    local marker="SHA-256 of \`$ZIP_NAME\`:" body notes
+    # Read the notes on their own, so a failed read aborts instead of replacing the
+    # changelog with only the checksum; only grep's "no lines left" status is tolerated.
+    body=$(gh release view "$TAG" -R "$REPO" --json body --jq .body)
+    notes=$(grep -vF "$marker" <<<"$body" || [[ $? -eq 1 ]])
+    printf '%s\n\n%s `%s`\n' "$notes" "$marker" "$SHA" | gh release edit "$TAG" -R "$REPO" --notes-file -
+    echo "Uploaded $ZIP_NAME to $TAG ($SHA)"
+}
+
+# POST_STAGE=upload: upload a zip an earlier POST_STAGE=build run made.
+if [[ "$STAGE" == upload ]]; then
+    ZIP="${POST_ZIP:-}"
+    [[ -n "$ZIP" && -f "$ZIP" ]] || fail "POST_STAGE=upload needs POST_ZIP, the zip to upload ('$ZIP' is not a file)."
+    [[ "$(basename "$ZIP")" == "$ZIP_NAME" ]] || fail "POST_ZIP must be named $ZIP_NAME, not $(basename "$ZIP")."
+    SHA=$(shasum -a 256 "$ZIP" | cut -d' ' -f1)
+    upload_zip
+    exit 0
+fi
 
 # The build output must not land on the internal disk: insist that the scratch
 # path's parent exists (for the default, that the SSD is mounted).
@@ -174,37 +227,16 @@ fi
 echo "$ZIP"
 echo "sha256: $SHA"
 
-# 7. Upload and note the sha256 in the release notes.
-if [[ "$DRY_RUN" == 1 ]]; then
-    echo "[dry run] would upload $ZIP_NAME to $REPO release $TAG and add its sha256 to the notes"
+if [[ "$STAGE" == build ]]; then
+    if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
+        {
+            echo "zip=$ZIP"
+            echo "sha256=$SHA"
+        } >>"$GITHUB_OUTPUT"
+    fi
+    echo "Built $ZIP_NAME; not uploading it (POST_STAGE=build)"
     exit 0
 fi
-# Without --clobber, GitHub refuses a second asset of the same name, so if
-# another run (the workflow, or the release Mac) uploaded the zip while this one
-# was building, this upload fails and the release keeps the first zip and its
-# sha256. Only FORCE=1 replaces it.
-upload_flags=()
-[[ "$FORCE" == 1 ]] && upload_flags=(--clobber)
-if ! gh release upload "$TAG" "$ZIP" -R "$REPO" ${upload_flags[@]+"${upload_flags[@]}"}; then
-    if grep -qxF "$ZIP_NAME" <<<"$(gh release view "$TAG" -R "$REPO" --json assets --jq '.assets[].name')"; then
-        echo "Another run uploaded $ZIP_NAME to $TAG while this one was building; keeping that one (FORCE=1 replaces it)"
-        exit 0
-    fi
-    fail "could not upload $ZIP_NAME to $TAG"
-fi
 
-marker="SHA-256 of \`$ZIP_NAME\`:"
-# Read the notes on their own, so a failed read aborts instead of replacing the
-# changelog with only the checksum; only grep's "no lines left" status is tolerated.
-body=$(gh release view "$TAG" -R "$REPO" --json body --jq .body)
-notes=$(grep -vF "$marker" <<<"$body" || [[ $? -eq 1 ]])
-printf '%s\n\n%s `%s`\n' "$notes" "$marker" "$SHA" | gh release edit "$TAG" -R "$REPO" --notes-file -
-echo "Uploaded $ZIP_NAME to $TAG ($SHA)"
-
-# In GitHub Actions, hand the uploaded zip to the provenance attestation step.
-if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
-    {
-        echo "zip=$ZIP"
-        echo "sha256=$SHA"
-    } >>"$GITHUB_OUTPUT"
-fi
+# 7. Upload and note the sha256 in the release notes.
+upload_zip
