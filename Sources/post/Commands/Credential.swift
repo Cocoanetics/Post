@@ -14,7 +14,7 @@ extension PostCLI {
                 Only the daemon reads and writes the secret store; these commands ask it over its local \
                 socket, so the daemon must be running. A changed login is used from the next connection on.
                 """,
-            subcommands: [Set.self, AddOAuth.self, Delete.self, List.self]
+            subcommands: [Set.self, AddOAuth.self, Delete.self, List.self, Import.self]
         )
 
         struct Set: AsyncParsableCommand {
@@ -275,6 +275,7 @@ extension PostCLI {
                     print("No credentials stored.")
                     return
                 }
+                let fromFile = credentials.filter { $0.fromConfigFile == true }
 
                 func protocolName(_ credential: CredentialInfo) -> String {
                     credential.credentialProtocol
@@ -287,12 +288,66 @@ extension PostCLI {
                 let protocolWidth = max("Protocol".count, credentials.map { protocolName($0).count }.max() ?? 0)
                 let userWidth = max("Username".count, credentials.map { $0.username.count }.max() ?? 0)
                 let securityWidth = max("Security".count, credentials.map { securityName($0).count }.max() ?? 0)
+                func source(_ credential: CredentialInfo) -> String {
+                    credential.fromConfigFile == true ? "config file" : "secret store"
+                }
+                let hostWidth = max("Host".count, credentials.map { "\($0.host):\($0.port)".count }.max() ?? 0)
 
-                print("\("ID".padded(to: idWidth))  \("Protocol".padded(to: protocolWidth))  \("Username".padded(to: userWidth))  \("Security".padded(to: securityWidth))  Host")
-                print([idWidth, protocolWidth, userWidth, securityWidth, 4].map { String(repeating: "-", count: $0) }.joined(separator: "  "))
+                print("\("ID".padded(to: idWidth))  \("Protocol".padded(to: protocolWidth))  \("Username".padded(to: userWidth))  \("Security".padded(to: securityWidth))  \("Host".padded(to: hostWidth))  Source")
+                print([idWidth, protocolWidth, userWidth, securityWidth, hostWidth, 6].map { String(repeating: "-", count: $0) }.joined(separator: "  "))
 
                 for cred in credentials {
-                    print("\(cred.server.padded(to: idWidth))  \(protocolName(cred).padded(to: protocolWidth))  \(cred.username.padded(to: userWidth))  \(securityName(cred).padded(to: securityWidth))  \(cred.host):\(cred.port)")
+                    print("\(cred.server.padded(to: idWidth))  \(protocolName(cred).padded(to: protocolWidth))  \(cred.username.padded(to: userWidth))  \(securityName(cred).padded(to: securityWidth))  \("\(cred.host):\(cred.port)".padded(to: hostWidth))  \(source(cred))")
+                }
+
+                ConfigPasswordHint.print(servers: fromFile.map(\.server), file: fromFile.first?.store ?? "~/.post.json")
+            }
+        }
+
+        struct Import: AsyncParsableCommand {
+            static let configuration = CommandConfiguration(
+                commandName: "import",
+                abstract: "Move the plain-text passwords of ~/.post.json into the daemon's secret store",
+                discussion: """
+                    The daemon copies each IMAP and SMTP login that has a password in ~/.post.json into its \
+                    secret store and reads it back. Only then does it remove the "password" fields from the \
+                    file, after saving the previous file as ~/.post.json.bak (which still holds the \
+                    passwords: delete it once you have checked the result). Other settings and unknown keys \
+                    are kept; a symlinked file is written through to its target, with its permissions kept. \
+                    If the store already has the same login, the password is only removed from the file. If \
+                    the store has a different host or username, that server is reported and left untouched. \
+                    With --keep-config the logins are copied but the file is not changed, for a file synced \
+                    between machines: run that on each machine, then a plain import once. The CLI never reads \
+                    the passwords itself. Needs the running daemon.
+                    """
+            )
+
+            @Option(name: .long, help: "Only this server [default: every server with a password in ~/.post.json]")
+            var server: String?
+
+            @Flag(name: .long, help: "Copy into the secret store but leave ~/.post.json unchanged")
+            var keepConfig = false
+
+            func run() async throws {
+                let report = try await PostProxy.withManagementClient { client in
+                    try await client.importCredentials(server: server, keepConfig: keepConfig)
+                }
+
+                if report.servers.isEmpty {
+                    print("No passwords in \(report.configFile); nothing to import.")
+                    return
+                }
+                for entry in report.servers {
+                    print(entry.summary)
+                }
+                if let backup = report.backupFile {
+                    print("The previous \(report.configFile) is in \(backup); it still holds the passwords, so delete it once you have checked the result.")
+                }
+                if let error = report.configError {
+                    "Could not rewrite \(report.configFile): \(error)\n".writeToStandardError()
+                }
+                if report.configError != nil || report.servers.contains(where: { $0.outcome == "conflict" || $0.outcome == "failed" }) {
+                    throw ExitCode.failure
                 }
             }
         }

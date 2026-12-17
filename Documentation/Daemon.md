@@ -158,6 +158,10 @@ Credentials are resolved in this order:
 2. **Inline credentials** in `~/.post.json`
 3. Error if neither is found
 
+For sending, an `smtp.credentials` login in `~/.post.json` that has a password is used before the secret store; one without a password (after `post credential import`) is skipped.
+
+Passwords in `~/.post.json` keep working, but `post credential import` moves them into the secret store (see [Moving passwords out of `~/.post.json`](#moving-passwords-out-of-postjson)). Until you do, the daemon logs a warning at start naming the servers, `post servers` and `post credential list` print a note to stderr, and `post credential list` shows those logins with the source `config file`.
+
 ### Secret store (recommended)
 
 These commands ask the running daemon, which stores the login and uses it from the next
@@ -215,6 +219,28 @@ For testing, credentials can be specified directly in the config:
 `security` is optional (`"tls"` or `"starttls"`) and is accepted in `credentials` and `smtp.credentials`; without it the mode follows the port.
 
 ⚠️ Inline passwords are stored in plain text. Use the secret store for production setups.
+
+### Moving passwords out of `~/.post.json`
+
+```bash
+post credential import                    # every server with a password in ~/.post.json
+post credential import --server work      # only this one
+post credential import --keep-config      # copy into the secret store, leave the file as it is
+```
+
+The daemon does the whole import, so the CLI never reads a password. For each server it copies the IMAP (`credentials`) and SMTP (`smtp.credentials`) login into the secret store and reads it back. Only then does it remove the `password` fields from `~/.post.json`, and it reports per server what happened:
+
+- **moved** — the login was copied into the store and its password removed from the file;
+- **already in the store** — the store has the same host and username, so the file's password is only removed. For IMAP the stored login was already the one in use. For SMTP the file's login is the one in use, so if the stored SMTP password login has a different port, connection mode or password, that is reported as a conflict instead (store the file's login with `post credential set --server <id> --protocol smtp`, which takes its values and password from the file, then import again). A stored OAuth authorization for the same account counts as stored: sending then uses it, on the port it was set up with;
+- **conflict** — the store has a login with a different host or username. That server is left untouched, in the store and in the file.
+
+Before the file is replaced, its previous contents are saved as `~/.post.json.bak` with the same permissions. That copy still holds the passwords: delete it once you have checked the result. The rewrite keeps every other setting, including keys Post does not know, and writes `command` paths without `\/`. If `~/.post.json` is a symlink (synced dotfiles), its target is written and the link stays. The file keeps its permissions, and it is replaced atomically.
+
+**A file shared between machines:** run `post credential import --keep-config` on each machine, which fills that machine's store and leaves the file byte for byte as it was. Then run a plain `post credential import` once to strip the shared file.
+
+⚠️ Releases before this one require `password` in every login of `~/.post.json`, so an older Post cannot load the file once a plain import has removed it. If any machine sharing the config file still runs an older Post (or you might downgrade), use `--keep-config` until every machine is updated.
+
+A later release will stop reading passwords from `~/.post.json`; a server that still has one will then fail with an error naming `post credential import`.
 
 ## Managing API keys and credentials
 

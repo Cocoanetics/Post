@@ -46,7 +46,8 @@ public actor IMAPConnectionManager {
                     host: resolved?.host,
                     port: resolved?.port,
                     username: resolved?.username,
-                    command: config?.command
+                    command: config?.command,
+                    passwordInConfigFile: config?.loginsWithPasswords.isEmpty == false ? true : nil
                 )
             }
     }
@@ -94,8 +95,9 @@ public actor IMAPConnectionManager {
     public func resolveSMTPCredentials(forServer serverId: String) throws -> PostConfiguration.ResolvedCredentials {
         let serverConfig = try resolveServerConfiguration(serverId: serverId)
         
-        // Try config credentials first
-        if let smtp = serverConfig.smtp, let creds = smtp.credentials {
+        // Try config credentials first. One whose password was moved into the secret
+        // store (`post credential import`) is skipped.
+        if let smtp = serverConfig.smtp, let creds = smtp.credentials, creds.hasPassword {
             return PostConfiguration.ResolvedCredentials(
                 host: creds.host,
                 port: creds.port,

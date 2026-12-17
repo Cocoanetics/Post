@@ -40,6 +40,10 @@ class Post < Formula
       Without ~/.post.json, servers are discovered from the Keychain. If you
       have ~/.post.json, add the server id there first (e.g. "<server-id>": {})
       before running `post credential set`. See GitHub for advanced settings.
+
+      Passwords in ~/.post.json keep working, but move them into the Keychain
+      with `post credential import` (the daemon must be running). It keeps the
+      old file as ~/.post.json.bak; delete that once you have checked the result.
     EOS
   end
 

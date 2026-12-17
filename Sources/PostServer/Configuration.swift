@@ -20,6 +20,24 @@ public struct PostConfiguration: Codable, Sendable {
         self.password = password
         self.security = security
       }
+
+      private enum CodingKeys: String, CodingKey {
+        case host, port, username, password, security
+      }
+
+      /// A login whose password was moved into the secret store (`post credential import`)
+      /// has no `password` key any more; it decodes with an empty password.
+      public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        host = try container.decode(String.self, forKey: .host)
+        port = try container.decode(Int.self, forKey: .port)
+        username = try container.decode(String.self, forKey: .username)
+        password = try container.decodeIfPresent(String.self, forKey: .password) ?? ""
+        security = try container.decodeIfPresent(ConnectionSecurity.self, forKey: .security)
+      }
+
+      /// The login carries a password, in plain text in the configuration file.
+      public var hasPassword: Bool { !password.isEmpty }
     }
     
     public struct SMTPConfiguration: Codable, Sendable {
@@ -45,6 +63,22 @@ public struct PostConfiguration: Codable, Sendable {
       self.idleMailbox = idleMailbox
       self.credentials = credentials
       self.smtp = smtp
+    }
+
+    /// The logins of this server that have a plain-text password in the configuration file.
+    public var loginsWithPasswords: [CredentialProtocol] {
+      var logins: [CredentialProtocol] = []
+      if credentials?.hasPassword == true { logins.append(.imap) }
+      if smtp?.credentials?.hasPassword == true { logins.append(.smtp) }
+      return logins
+    }
+
+    /// The login of `credentialProtocol` written in the configuration file, if any.
+    public func login(for credentialProtocol: CredentialProtocol) -> Credentials? {
+      switch credentialProtocol {
+      case .imap: return credentials
+      case .smtp: return smtp?.credentials
+      }
     }
   }
 
@@ -214,6 +248,38 @@ public struct PostConfiguration: Codable, Sendable {
   /// A copy with `servers` replaced and every other setting kept.
   public func replacingServers(_ servers: [String: ServerConfiguration]) -> PostConfiguration {
     PostConfiguration(servers: servers, httpPort: httpPort, socketPath: socketPath, adminGroup: adminGroup)
+  }
+
+  /// The servers whose logins still have plain-text passwords in the configuration file,
+  /// sorted by ID, with which logins those are.
+  public var serversWithPasswordsInFile: [(id: String, logins: [CredentialProtocol])] {
+    servers.keys.sorted().compactMap { id in
+      let logins = servers[id]?.loginsWithPasswords ?? []
+      return logins.isEmpty ? nil : (id, logins)
+    }
+  }
+
+  /// The warning the daemon logs at start while `serversWithPasswordsInFile` is not empty;
+  /// nil when no password is left in the file.
+  public func passwordsInFileWarning(file: URL = PostConfiguration.defaultFileURL, store: String) -> String? {
+    let ids = serversWithPasswordsInFile.map(\.id)
+    guard !ids.isEmpty else { return nil }
+    let list = ids.map { "'\($0)'" }.joined(separator: ", ")
+    let noun = ids.count == 1 ? "server" : "servers"
+    return """
+      \(Self.displayPath(of: file)) still holds plain-text passwords for \(noun) \(list). \
+      They keep working; move them into \(store) with `post credential import`.
+      """
+  }
+
+  /// A path for messages, with the home folder written as `~`.
+  public static func displayPath(of fileURL: URL) -> String {
+    let path = fileURL.path
+    let home = FileManager.default.homeDirectoryForCurrentUser.path
+    if !home.isEmpty, home != "/", path.hasPrefix(home + "/") {
+      return "~" + path.dropFirst(home.count)
+    }
+    return path
   }
 
   public func server(withID id: String) -> ServerConfiguration? {

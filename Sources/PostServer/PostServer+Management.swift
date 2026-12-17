@@ -189,7 +189,7 @@ extension PostServer {
     internal func listCredentialsNow(credentialProtocol: CredentialProtocol?) throws -> [CredentialInfo] {
         let protocols = credentialProtocol.map { [$0] } ?? CredentialProtocol.allCases
         let store = credentialStore.displayName
-        return try protocols
+        let stored = try protocols
             .flatMap { proto in
                 try credentialStore.list(type: proto.credentialType).map { stored in
                     CredentialInfo(
@@ -198,10 +198,32 @@ extension PostServer {
                         store: store)
                 }
             }
+        return (stored + configFileLogins(protocols: protocols))
             .sorted {
                 let order = $0.server.localizedCaseInsensitiveCompare($1.server)
-                return order == .orderedSame ? $0.credentialProtocol < $1.credentialProtocol : order == .orderedAscending
+                if order != .orderedSame { return order == .orderedAscending }
+                if $0.credentialProtocol != $1.credentialProtocol { return $0.credentialProtocol < $1.credentialProtocol }
+                // The secret store's login first: it is the one used for IMAP.
+                return ($0.fromConfigFile ?? false) == false && ($1.fromConfigFile ?? false)
             }
+    }
+
+    /// The logins with a plain-text password in ~/.post.json, without the password. A file that
+    /// cannot be read lists none: the stored logins are listed all the same.
+    private func configFileLogins(protocols: [CredentialProtocol]) -> [CredentialInfo] {
+        guard let file = try? PostConfiguration.loadFile(from: configurationFile) else {
+            return []
+        }
+        let fileName = PostConfiguration.displayPath(of: configurationFile)
+        return file.serversWithPasswordsInFile.flatMap { entry in
+            entry.logins.filter(protocols.contains).compactMap { proto -> CredentialInfo? in
+                guard let login = file.server(withID: entry.id)?.login(for: proto) else { return nil }
+                return CredentialInfo(
+                    server: entry.id, credentialProtocol: proto.rawValue, host: login.host, port: login.port,
+                    username: login.username, security: login.security?.rawValue, isOAuth: false,
+                    store: fileName, fromConfigFile: true)
+            }
+        }
     }
 
     // MARK: Helpers
@@ -270,14 +292,14 @@ extension PostServer {
         await startIdleWatches()
     }
 
-    private static func normalizedServerID(_ server: String) throws -> String {
+    internal static func normalizedServerID(_ server: String) throws -> String {
         guard let id = nonEmpty(server) else {
             throw ManagementError.emptyServerID
         }
         return id
     }
 
-    private static func nonEmpty(_ value: String?) -> String? {
+    internal static func nonEmpty(_ value: String?) -> String? {
         guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
             return nil
         }

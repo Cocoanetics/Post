@@ -63,6 +63,8 @@ The daemon holds all IMAP connections. Both the CLI and AI agents talk to the da
 ### 🔐 Secure Credential Storage
 Store credentials directly in config (simple) or in the secret store (recommended): the login Keychain on macOS, an encrypted file on Linux — credentials never leave your machine. Only the daemon reads and writes the secret store; `post credential …` and `post api-key …` ask the running daemon over its local socket. See [Post on Linux](Documentation/Linux.md).
 
+Already have passwords in `~/.post.json`? `post credential import` moves them into the secret store and removes them from the file, keeping a `~/.post.json.bak` (see [Moving passwords out of `~/.post.json`](Documentation/Daemon.md#moving-passwords-out-of-postjson)).
+
 ### 📝 Markdown Email Drafts
 Draft rich HTML emails from plain markdown files. Post handles the conversion and creates drafts in your mail client, ready to review and send.
 
@@ -117,6 +119,9 @@ post credential set --server personal --host imap.gmail.com --port 993
 
 # Optional: a separate SMTP login for sending
 post credential set --server personal --protocol smtp --host smtp.gmail.com
+
+# Passwords already in ~/.post.json? Move them into the secret store
+post credential import
 ```
 
 Managing credentials and API keys needs the running daemon. The daemon accepts these requests

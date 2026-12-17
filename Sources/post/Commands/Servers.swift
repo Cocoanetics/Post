@@ -12,6 +12,7 @@ extension PostCLI {
         func run() async throws {
             try await PostProxy.withClient { client in
                 let servers = try await client.listServers()
+                ConfigPasswordHint.print(servers: servers.filter { $0.passwordInConfigFile == true }.map(\.id))
                 if globals.json {
                     servers.printAsJSON()
                     return

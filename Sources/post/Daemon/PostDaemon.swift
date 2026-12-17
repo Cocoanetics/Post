@@ -117,6 +117,12 @@ extension PostDaemon {
             let server = PostServer(
                 configuration: configuration,
                 managementAccess: ManagementAccessPolicy(adminGroupID: adminGroupID))
+
+            // Plain-text passwords in ~/.post.json keep working, but only an explicit
+            // `post credential import` moves them into the secret store (#73).
+            if let warning = configuration.passwordsInFileWarning(store: server.secretStoreDisplayName) {
+                daemonLogger.warning("\(warning)")
+            }
             var transports: [any Transport] = []
 
             do {

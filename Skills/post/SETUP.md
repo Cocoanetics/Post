@@ -107,6 +107,17 @@ Delete a server credential:
 post credential delete --server work
 ```
 
+### Passwords already in `~/.post.json`
+
+Plain-text `password` fields in `~/.post.json` keep working, but the daemon warns about them at start and `post servers` / `post credential list` print a note to stderr. Move them into the secret store:
+
+```bash
+post credential import                 # all servers; or --server work
+post credential import --keep-config   # config synced between machines: copy only, file unchanged
+```
+
+The daemon copies each IMAP and SMTP login into the store, reads it back, then removes only the `password` fields from the file. The previous file is saved as `~/.post.json.bak`, which still holds the passwords: delete it after checking. A server whose stored login has a different host or username is reported as a conflict and left untouched. For a synced file, run `--keep-config` on each machine, then a plain `import` once.
+
 ### Who may manage credentials and keys
 
 The daemon accepts `post credential …` and `post api-key …` only over its local Unix socket, from its own user, root, or members of `adminGroup` in `~/.post.json` (by effective group). It refuses them over TCP/Bonjour and HTTP whatever API key is sent, so a scoped key never lets an agent manage keys or credentials.
