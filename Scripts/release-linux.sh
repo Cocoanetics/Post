@@ -157,13 +157,39 @@ fi
 
 sdk_args=()
 [[ -n "${POST_SWIFT_SDKS_PATH:-}" ]] && sdk_args+=(--swift-sdks-path "$POST_SWIFT_SDKS_PATH")
-if ! swift sdk list ${sdk_args[@]+"${sdk_args[@]}"} 2>/dev/null | grep -F "$SDK" >/dev/null; then
+# `swift sdk list` names installed bundles (swift-6.4.2-RELEASE_static-linux-0.1.0),
+# not the target triples `--swift-sdk` accepts (x86_64-swift-linux-musl). A
+# musl triple is served by the Static Linux SDK bundle; any other value must
+# be listed as itself.
+sdk_installed() {
+    local installed
+    installed=$(swift sdk list ${sdk_args[@]+"${sdk_args[@]}"} 2>/dev/null) || return 1
+    grep -qxF "$SDK" <<<"$installed" && return 0
+    [[ "$SDK" == *-swift-linux-musl ]] && grep -q "_static-linux-" <<<"$installed"
+}
+if ! sdk_installed; then
     [[ -n "${POST_STATIC_SDK_URL:-}" && -n "${POST_STATIC_SDK_CHECKSUM:-}" ]] \
         || fail "Swift SDK $SDK is not installed. Set POST_STATIC_SDK_URL and POST_STATIC_SDK_CHECKSUM (see Scripts/README.md), or install it with \`swift sdk install\`."
     swift sdk install ${sdk_args[@]+"${sdk_args[@]}"} "$POST_STATIC_SDK_URL" --checksum "$POST_STATIC_SDK_CHECKSUM"
 fi
-swift sdk list ${sdk_args[@]+"${sdk_args[@]}"} | grep -F "$SDK" >/dev/null \
-    || fail "Swift SDK $SDK is still not available after install."
+sdk_installed || fail "Swift SDK $SDK is still not available after install."
+
+# XMLKit finds libxml2 through pkg-config. Unpointed, that answers with the
+# build host's glibc headers (/usr/include/libxml2, built with ICU), which the
+# musl cross build cannot use. The Static Linux SDK ships its own libxml2; its
+# .pc file names the prefix it was built at, so write a copy with the SDK's
+# real path and put only that directory on PKG_CONFIG_PATH.
+if [[ "$SDK" == *-swift-linux-musl ]]; then
+    sdk_roots=${POST_SWIFT_SDKS_PATH:-$HOME/.swiftpm/swift-sdks}
+    sysroot=$(find "$sdk_roots" -maxdepth 6 -type d -path "*musl*.sdk/${SDK%%-*}" 2>/dev/null | head -1)
+    [[ -n "$sysroot" && -f "$sysroot/usr/lib/pkgconfig/libxml-2.0.pc" ]] \
+        || fail "the Static Linux SDK for ${SDK%%-*} has no libxml-2.0.pc under $sdk_roots."
+    pc_dir="$SCRATCH/pkgconfig-${SDK%%-*}"
+    mkdir -p "$pc_dir"
+    sed "s|^prefix=.*|prefix=$sysroot/usr|" "$sysroot/usr/lib/pkgconfig/libxml-2.0.pc" >"$pc_dir/libxml-2.0.pc"
+    export PKG_CONFIG_PATH="$pc_dir"
+    export PKG_CONFIG_LIBDIR="$pc_dir"
+fi
 
 # `--product post` builds the CLI and the library it links, not SwiftMail's
 # demo executables. Those demos depend on swift-dotenv, which imports Glibc

@@ -1,13 +1,13 @@
 {
-  "originHash" : "8ba7154631204303737afbe729a5855944fa7cc394b0327889bb45aa06bc869f",
+  "originHash" : "e5d38f2715c805f36b7d769b93fc62df194a159ee991a96c9611d57ad66621e4",
   "pins" : [
     {
       "identity" : "jsonfoundation",
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/Cocoanetics/JSONFoundation.git",
       "state" : {
-        "revision" : "faceccfb9c72c9ba7c872053fc7cf479c1dc1a76",
-        "version" : "3.2.1"
+        "revision" : "bf30a118a1ea93084ac8f39dcf198c814442c8d5",
+        "version" : "3.2.2"
       }
     },
     {
@@ -256,8 +256,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/Cocoanetics/SwiftMCP",
       "state" : {
-        "revision" : "2c83c544b5f66fa80dbfc26da74db60b0837db04",
-        "version" : "1.16.0"
+        "revision" : "954fc0f9a987b03bbdc742a85b09d4ac2657470c",
+        "version" : "1.16.1"
       }
     },
     {
