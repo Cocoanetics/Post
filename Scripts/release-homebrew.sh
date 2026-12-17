@@ -73,7 +73,14 @@ download_assets() {
         override=$(local_override "$name")
         [[ -n "$override" ]] && continue
         rm -f "$work/$name"
-        gh release download "$TAG" -R "Cocoanetics/Post" --pattern "$name" --dir "$work" >/dev/null 2>&1
+        # This function is an `until` condition, where bash turns errexit off,
+        # so a failed download must be returned explicitly. Otherwise a later
+        # successful download makes the whole function succeed.
+        if ! gh release download "$TAG" -R "Cocoanetics/Post" --pattern "$name" --dir "$work" >/dev/null 2>&1; then
+            rm -f "$work/$name"
+            return 1
+        fi
+        [[ -s "$work/$name" ]] || return 1
     done
 }
 
@@ -108,7 +115,7 @@ EOM
             exit 1
         fi
         if ((announced == 0)); then
-            echo "Waiting up to $wait_text for $MACOS_NAME, $LINUX_INTEL_NAME and $LINUX_ARM_NAME on release $TAG…" >&2
+            echo "Waiting up to $wait_text for $MACOS_NAME, $LINUX_INTEL_NAME and $LINUX_ARM_NAME on release $TAG..." >&2
             announced=1
         fi
         sleep $((deadline - SECONDS < INTERVAL ? deadline - SECONDS : INTERVAL))
@@ -121,10 +128,13 @@ sha_of() { # asset name
     override=$(local_override "$name")
     if [[ -n "$override" ]]; then
         sha256_file "$override"
-    elif [[ -f "$work/$name" ]]; then
+    elif [[ -s "$work/$name" ]]; then
         sha256_file "$work/$name"
-    else
+    elif [[ "$DRY_RUN" == 1 ]]; then
         printf '%s' "$placeholder"
+    else
+        echo "error: $name was not downloaded; refusing to publish a placeholder checksum" >&2
+        exit 1
     fi
 }
 
