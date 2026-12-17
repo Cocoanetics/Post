@@ -204,9 +204,10 @@ extension PostServer {
     ///
     /// A different host or username is a conflict. For IMAP a different password, port or
     /// connection mode is not: the stored login wins, so the file's was never used. For SMTP the
-    /// file's login is the one in use, so a stored login that differs from it in port, effective
-    /// connection mode or password is a conflict too: dropping the file's password would switch
-    /// sending to it.
+    /// file's login is the one in use, so a stored password login that differs from it in port,
+    /// effective connection mode or password is a conflict too: dropping the file's password would
+    /// switch sending to it. A stored OAuth authorization for the same account counts as stored:
+    /// sending switches to it, on the port it was set up with.
     private static func conflict(
         _ proto: CredentialProtocol, server id: String,
         file login: PostConfiguration.ServerConfiguration.Credentials, stored: StoredLogin,
@@ -217,7 +218,7 @@ extension PostServer {
         if !sameHost || !sameUser {
             return "\(proto.label): \(store) has \(stored.username) at \(stored.host), \(fileName) has \(login.username) at \(login.host)."
         }
-        guard proto == .smtp else {
+        guard proto == .smtp, let storedPassword = stored.password else {
             return nil
         }
         let fix = """
@@ -232,7 +233,7 @@ extension PostServer {
                 \(fileName) has port \(login.port) (\(fileSecurity.rawValue)), which is the one used for sending. \(fix)
                 """
         }
-        if let storedPassword = stored.password, storedPassword != login.password {
+        if storedPassword != login.password {
             return """
                 SMTP: \(store) has a different password for \(stored.username) at \(stored.host) than \(fileName), \
                 whose password is the one used for sending. \(fix)

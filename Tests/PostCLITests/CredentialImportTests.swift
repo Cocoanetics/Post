@@ -502,6 +502,32 @@ final class CredentialImportTests: XCTestCase {
         XCTAssertEqual(sending.effectiveSecurity(isSMTP: true), .starttls)
     }
 
+    func testStoredOAuthOnAnotherSMTPPortCountsAsStored() async throws {
+        // The OAuth authorization of the same account sends on its own port (465, TLS), not the
+        // file's 587 with STARTTLS. The port check is for password logins only, so the import strips.
+        let secrets = InMemorySecretStore()
+        try CredentialStore(store: secrets).storeOAuth(
+            id: "work", host: "imap.work.invalid", port: 993,
+            credentials: OAuthCredentials(
+                email: "me@work", clientID: "c", clientSecret: nil, accessToken: "a", refreshToken: "r", expiresAt: nil,
+                tokenEndpoint: URL(string: "https://oauth.invalid/token")!, smtpHost: "smtp.work.invalid", smtpPort: 465))
+        let daemon = try await startDaemon(secrets: secrets)
+        let (proxy, client) = try await socketClient(daemon)
+        defer { Task { await proxy.disconnect() } }
+
+        let report = try await client.importCredentials(server: "work", keepConfig: false)
+        let work = try XCTUnwrap(report.servers.first)
+        XCTAssertEqual(work.outcome, "alreadyStored", work.summary)
+        XCTAssertEqual(work.alreadyStored, ["imap", "smtp"])
+        XCTAssertEqual(work.conflicts, [])
+        XCTAssertTrue(work.passwordsRemoved)
+        XCTAssertFalse(try String(contentsOf: daemon.configurationFile, encoding: .utf8).contains("work-smtp-secret"))
+
+        let sending = try await daemon.server.connectionManager.resolveSMTPCredentials(forServer: "work")
+        XCTAssertEqual(sending.authentication, .xoauth2(OAuthCredentialKey(label: "work", service: .imap)))
+        XCTAssertEqual(sending.port, 465)
+    }
+
     // MARK: - Who may import
 
     func testImportIsRefusedToCallersOutsideTheSocket() async throws {
