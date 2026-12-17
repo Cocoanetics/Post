@@ -82,12 +82,9 @@ upload_zip() {
         fail "could not upload $ZIP_NAME to $TAG"
     fi
 
-    local marker="SHA-256 of \`$ZIP_NAME\`:" body notes
-    # Read the notes on their own, so a failed read aborts instead of replacing the
-    # changelog with only the checksum; only grep's "no lines left" status is tolerated.
-    body=$(gh release view "$TAG" -R "$REPO" --json body --jq .body)
-    notes=$(grep -vF "$marker" <<<"$body" || [[ $? -eq 1 ]])
-    printf '%s\n\n%s `%s`\n' "$notes" "$marker" "$SHA" | gh release edit "$TAG" -R "$REPO" --notes-file -
+    # note_release_sha re-reads the notes and retries, because the Linux jobs
+    # append their own sha256 lines at the same time.
+    note_release_sha "$REPO" "$TAG" "$ZIP_NAME" "$SHA"
     echo "Uploaded $ZIP_NAME to $TAG ($SHA)"
 }
 
@@ -96,7 +93,7 @@ if [[ "$STAGE" == upload ]]; then
     ZIP="${POST_ZIP:-}"
     [[ -n "$ZIP" && -f "$ZIP" ]] || fail "POST_STAGE=upload needs POST_ZIP, the zip to upload ('$ZIP' is not a file)."
     [[ "$(basename "$ZIP")" == "$ZIP_NAME" ]] || fail "POST_ZIP must be named $ZIP_NAME, not $(basename "$ZIP")."
-    SHA=$(shasum -a 256 "$ZIP" | cut -d' ' -f1)
+    SHA=$(sha256_file "$ZIP")
     upload_zip
     exit 0
 fi
@@ -209,7 +206,7 @@ echo "Designated requirement: $requirement"
 
 # 5. Zip: one file, `post`, at the top level; no extended attributes.
 (cd "$DIST/stage" && zip -X -q "$ZIP" post)
-SHA=$(shasum -a 256 "$ZIP" | cut -d' ' -f1)
+SHA=$(sha256_file "$ZIP")
 
 # 6. Notarize, only when asked. Homebrew installs aren't quarantined, so the
 # signature is what matters for the Keychain; notarization helps direct downloads.

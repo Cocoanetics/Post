@@ -15,6 +15,52 @@ fi
 TAG="${MC_RELEASE_TAG:-v$VERSION}"
 DRY_RUN="${DRY_RUN:-0}"
 
+# SHA-256 of a file. sha256sum is standard on Linux; shasum is standard on macOS.
+sha256_file() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | awk '{print $1}'
+    else
+        shasum -a 256 "$1" | awk '{print $1}'
+    fi
+}
+
+# Adds "SHA-256 of `<asset>`: `<sha>`" to the release notes, replacing an older
+# line for that same asset. The macOS and Linux jobs edit the notes at the same
+# time, so this re-reads after writing and retries when a concurrent edit
+# dropped the line.
+# usage: note_release_sha repo tag asset sha
+note_release_sha() {
+    local repo="$1" tag="$2" asset="$3" sha="$4"
+    # A second name in the same `local` is expanded before the first is set.
+    local marker="SHA-256 of \`$asset\`:"
+    local line="$marker \`$sha\`"
+    if [[ "$DRY_RUN" == 1 ]]; then
+        echo "[dry run] would add $line to $repo release $tag notes"
+        return 0
+    fi
+    local attempt body notes pause
+    for attempt in 1 2 3 4 5; do
+        # `.body // ""` so a release with no notes (JSON null) is not written back as the word "null".
+        body=$(gh release view "$tag" -R "$repo" --json body --jq '.body // ""')
+        if grep -qxF "$line" <<<"$body"; then
+            echo "Release notes already record $line"
+            return 0
+        fi
+        notes=$(grep -vF "$marker" <<<"$body" || [[ $? -eq 1 ]])
+        printf '%s\n\n%s\n' "$notes" "$line" | gh release edit "$tag" -R "$repo" --notes-file -
+        body=$(gh release view "$tag" -R "$repo" --json body --jq '.body // ""')
+        if grep -qxF "$line" <<<"$body"; then
+            echo "Noted $line"
+            return 0
+        fi
+        # Spread retries so two writers don't keep replacing each other in step.
+        pause=$((attempt + $(cksum <<<"$asset" | awk '{print $1 % 3}')))
+        sleep "$pause"
+    done
+    echo "could not keep the sha256 of $asset in the $tag release notes" >&2
+    return 1
+}
+
 # Current tip of a branch (commit OID).
 branch_head() { # repo branch
     gh api "repos/$1/branches/$2" --jq .commit.sha
