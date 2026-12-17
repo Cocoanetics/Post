@@ -238,6 +238,8 @@ Before the file is replaced, its previous contents are saved as `~/.post.json.ba
 
 **A file shared between machines:** run `post credential import --keep-config` on each machine, which fills that machine's store and leaves the file byte for byte as it was. Then run a plain `post credential import` once to strip the shared file.
 
+⚠️ Releases before this one require `password` in every login of `~/.post.json`, so an older Post cannot load the file once a plain import has removed it. If any machine sharing the config file still runs an older Post (or you might downgrade), use `--keep-config` until every machine is updated.
+
 A later release will stop reading passwords from `~/.post.json`; a server that still has one will then fail with an error naming `post credential import`.
 
 ## Managing API keys and credentials

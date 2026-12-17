@@ -232,7 +232,9 @@ post credential import --server work      # only this server
 post credential import --keep-config      # copy into the secret store, leave ~/.post.json unchanged
 ```
 
-The daemon copies each IMAP and SMTP login with a password in `~/.post.json` into its secret store, reads it back, and only then removes the `password` fields from the file. The previous file is saved as `~/.post.json.bak` (it still holds the passwords). A server whose stored login has a different host or username is reported as a conflict and left untouched; the command then exits with a failure status. Use `--keep-config` for a file synced between machines: import with it on each machine, then once without it. See [Moving passwords out of `~/.post.json`](Daemon.md#moving-passwords-out-of-postjson).
+The daemon copies each IMAP and SMTP login with a password in `~/.post.json` into its secret store, reads it back, and only then removes the `password` fields from the file. The previous file is saved as `~/.post.json.bak` (it still holds the passwords). A server whose stored login has a different host or username is reported as a conflict and left untouched; the command then exits with a failure status. Use `--keep-config` for a file synced between machines: import with it on each machine, then once without it.
+
+⚠️ Releases before this one require `password` in every login of `~/.post.json`, so once a plain `import` has removed it, an older Post cannot load the file at all. If any machine sharing the config file still runs an older Post (or you might downgrade), use `--keep-config` until every machine is updated. See [Moving passwords out of `~/.post.json`](Daemon.md#moving-passwords-out-of-postjson).
 
 #### `post credential delete` — Remove credentials
 
