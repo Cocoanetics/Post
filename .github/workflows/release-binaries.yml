@@ -255,8 +255,10 @@ jobs:
           fi
 
       # The official image is the swift.org 6.4.2 toolchain (Xcode's cannot use
-      # the Static Linux SDK). The tarball is written onto the runner temp mount
-      # so the host can attest and upload it; the container has no `gh`.
+      # the Static Linux SDK). It does not include file(1), which the script
+      # uses to reject a non-static ELF, so install it before the build. The
+      # tarball is written onto the runner temp mount so the host can attest
+      # and upload it; the container has no `gh`.
       - name: Build static binary
         id: build
         if: steps.present.outputs.present != 'true'
@@ -278,7 +280,7 @@ jobs:
             -e POST_SWIFT_SDKS_PATH=/runner-temp/sdks \
             -e POST_CACHE_PATH=/runner-temp/cache \
             swift:6.4.2-jammy \
-            Scripts/release-linux.sh "$RELEASE_VERSION"
+            -c 'set -euo pipefail; if ! command -v file >/dev/null 2>&1; then export DEBIAN_FRONTEND=noninteractive; apt-get update -qq; apt-get install -y -qq file; fi; exec bash Scripts/release-linux.sh "$1"' _ "$RELEASE_VERSION"
           [[ -f "$tarball" ]]
           sha=$(sha256sum "$tarball" | awk '{print $1}')
           echo "tarball=$tarball" >>"$GITHUB_OUTPUT"

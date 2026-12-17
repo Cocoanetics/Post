@@ -160,10 +160,12 @@ attestations (`contents`, `id-token`, `attestations`) and nothing else.
 
 Each Linux job builds inside `swift:6.4.2-jammy` (the image CI already uses)
 with the Static Linux SDK, on `ubuntu-24.04` for x86_64 and `ubuntu-24.04-arm`
-for aarch64. It checks that `file` reports a static ELF, runs `post --version`
-in plain `ubuntu:24.04` and `debian:12` containers, attests the tarball, then
-uploads it and does not edit the release notes. An archive already on the
-release is not rebuilt and not attested, same as the zip.
+for aarch64. That image does not include `file`, so the job installs it
+before the build and checks that it reports a static ELF. The runner checks
+the binary again, runs `post --version` in plain `ubuntu:24.04` and `debian:12`
+containers, attests the tarball, then uploads it and does not edit the release
+notes. An archive already on the release is not rebuilt and not attested,
+same as the zip.
 
 After those jobs finish, `release-notes.sh` downloads each archive that was
 uploaded and writes every SHA-256 line in one edit. A checksum another job

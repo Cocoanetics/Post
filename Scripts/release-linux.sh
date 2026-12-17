@@ -176,10 +176,17 @@ bin_dir=$("${build[@]}" --show-bin-path)
 built="$bin_dir/post"
 [[ -x "$built" ]] || fail "the build produced no $built"
 
-file_out=$(file "$built")
-echo "$file_out"
-[[ "$file_out" == *"ELF"* && "$file_out" == *"statically linked"* && "$file_out" == *"$file_arch"* ]] \
-    || fail "expected a static $file_arch ELF, got: $file_out"
+# swift:6.4.2-jammy does not ship file(1). The release workflow installs it
+# before this script. Without it, still pack the tarball: dying here would
+# throw away the static build, and the runner smoke step checks the binary.
+if command -v file >/dev/null 2>&1; then
+    file_out=$(file "$built")
+    echo "$file_out"
+    [[ "$file_out" == *"ELF"* && "$file_out" == *"statically linked"* && "$file_out" == *"$file_arch"* ]] \
+        || fail "expected a static $file_arch ELF, got: $file_out"
+else
+    echo "file(1) is not installed, so this script is not checking that $built is a static $file_arch ELF. The release workflow installs file and checks the binary on the runner."
+fi
 if command -v ldd >/dev/null 2>&1; then
     ldd_out=$(ldd "$built" 2>&1 || true)
     [[ "$ldd_out" == *"not a dynamic executable"* ]] \
