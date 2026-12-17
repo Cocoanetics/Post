@@ -97,10 +97,10 @@ Combine IDLE with handler scripts to build a "mail room" that automatically sort
 ## Getting Started
 
 ### Requirements
-- macOS 15.0+
-- Swift 6.4+ (Xcode 27.1+) to build from source. `brew install cocoanetics/tap/post` installs a signed universal binary and needs neither.
+- macOS 15.0+, or Linux (x86_64 or aarch64)
+- Swift 6.4+ (Xcode 27.1+) to build from source. `brew install cocoanetics/tap/post` installs a signed universal binary on macOS, and a fully static binary on Linux, and needs neither.
 
-CI builds on macOS with Swift 6.4 and on Linux with the pinned `swift:6.4.2-jammy` image.
+CI builds on macOS with Swift 6.4 and on Linux with the pinned `swift:6.4.2-jammy` image. Release builds publish the macOS zip and static `post-<version>-linux-x86_64.tar.gz` / `post-<version>-linux-aarch64.tar.gz` archives; see [Scripts/README.md](Scripts/README.md).
 
 ### Build & Run
 

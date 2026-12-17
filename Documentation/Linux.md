@@ -4,6 +4,23 @@ Post runs on Linux as well as on macOS. Two things differ: where secrets live (A
 IMAP/SMTP passwords and OAuth tokens), and that there is no Bonjour. The CLI reaches the
 daemon over a Unix socket on both platforms; other MCP clients use `httpPort` on Linux.
 
+## Installing a release
+
+On Linux with Homebrew (Linuxbrew):
+
+```bash
+brew install cocoanetics/tap/post
+post --version
+```
+
+That installs a fully static binary, so there is no Swift runtime and no
+particular glibc to install. The same tap on macOS installs the signed
+universal zip instead. Without Homebrew, download
+`post-<version>-linux-x86_64.tar.gz` or `post-<version>-linux-aarch64.tar.gz`
+from the GitHub release. Each archive contains `post` and a `postd` symlink to
+it. `gh attestation verify` checks that the archive was built by this
+repository's release workflow. See [Scripts/README.md](../Scripts/README.md).
+
 | | macOS | Linux |
 |---|---|---|
 | Secret store | the login Keychain | one encrypted file |

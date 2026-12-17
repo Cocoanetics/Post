@@ -15,6 +15,92 @@ fi
 TAG="${MC_RELEASE_TAG:-v$VERSION}"
 DRY_RUN="${DRY_RUN:-0}"
 
+# SHA-256 of a file. sha256sum is standard on Linux; shasum is standard on macOS.
+sha256_file() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | awk '{print $1}'
+    else
+        shasum -a 256 "$1" | awk '{print $1}'
+    fi
+}
+
+# Writes every "SHA-256 of `<asset>`: `<sha>`" line in one release-note edit.
+# A read-after-write check cannot keep two concurrent editors honest: each can
+# verify its own line and still have the other replace the body afterwards.
+# Callers that run in parallel must not use this. The release workflow has one
+# notes job, which passes every archive in a single call.
+# usage: note_release_shas repo tag asset sha [asset sha...]
+note_release_shas() {
+    local repo="$1" tag="$2"
+    shift 2
+    if (( $# == 0 || $# % 2 != 0 )); then
+        echo "usage: note_release_shas repo tag asset sha [asset sha...]" >&2
+        return 64
+    fi
+    local -a markers=() lines=()
+    local asset sha marker line
+    while (( $# )); do
+        asset="$1"
+        sha="$2"
+        shift 2
+        marker="SHA-256 of \`$asset\`:"
+        line="$marker \`$sha\`"
+        markers+=("$marker")
+        lines+=("$line")
+    done
+    if [[ "$DRY_RUN" == 1 ]]; then
+        local dry
+        for dry in "${lines[@]}"; do
+            echo "[dry run] would add $dry to $repo release $tag notes"
+        done
+        return 0
+    fi
+    local attempt body notes marker_line checksum_line missing
+    for attempt in 1 2 3 4 5; do
+        # `.body // ""` so a release with no notes (JSON null) is not written back as the word "null".
+        body=$(gh release view "$tag" -R "$repo" --json body --jq '.body // ""')
+        missing=0
+        for checksum_line in "${lines[@]}"; do
+            grep -qxF "$checksum_line" <<<"$body" || missing=1
+        done
+        if [[ "$missing" -eq 0 ]]; then
+            printf 'Release notes already record %s\n' "${lines[@]}"
+            return 0
+        fi
+        notes="$body"
+        for marker_line in "${markers[@]}"; do
+            notes=$(grep -vF "$marker_line" <<<"$notes" || [[ $? -eq 1 ]])
+        done
+        {
+            if [[ -n "$notes" ]]; then
+                printf '%s\n\n' "$notes"
+            fi
+            printf '%s\n' "${lines[@]}"
+        } | gh release edit "$tag" -R "$repo" --notes-file -
+        body=$(gh release view "$tag" -R "$repo" --json body --jq '.body // ""')
+        missing=0
+        for checksum_line in "${lines[@]}"; do
+            if ! grep -qxF "$checksum_line" <<<"$body"; then
+                missing=1
+            fi
+        done
+        if [[ "$missing" -eq 0 ]]; then
+            printf 'Noted %s\n' "${lines[@]}"
+            return 0
+        fi
+        sleep "$attempt"
+    done
+    echo "could not keep the checksums in the $tag release notes" >&2
+    return 1
+}
+
+# Adds one checksum line. For a single local upload. Parallel jobs must call
+# note_release_shas once, with every asset, instead of calling this together.
+# usage: note_release_sha repo tag asset sha
+note_release_sha() {
+    note_release_shas "$1" "$2" "$3" "$4"
+}
+
 # Current tip of a branch (commit OID).
 branch_head() { # repo branch
     gh api "repos/$1/branches/$2" --jq .commit.sha

@@ -3,48 +3,84 @@
 class Post < Formula
   desc "Local mail daemon, MCP server, and CLI — built in Swift"
   homepage "https://github.com/Cocoanetics/Post"
-  url "@URL@"
+  # Signed universal zip, built by Scripts/release-binaries.sh. Its signature
+  # names the identifier and team rather than a hash, so Keychain items keep
+  # trusting it across upgrades. This is the macOS archive. The on_linux block
+  # replaces it. Homebrew's formula style rejects url and sha256 written
+  # directly inside on_macos, so the macOS 15 requirement lives there alone.
+  url "@MACOS_URL@"
   version "@VERSION@"
-  sha256 "@SHA256@"
+  sha256 "@MACOS_SHA256@"
   license "MIT"
 
-  # A universal (arm64 + x86_64) binary signed with Cocoanetics' Developer ID,
-  # built by Scripts/release-binaries.sh. Its signature names the identifier
-  # and team rather than a hash, so Keychain items keep trusting it across
-  # upgrades.
   # SwiftMail pins a swift-nio-imap revision that declares macOS 15.
-  depends_on macos: :sequoia
+  # Kept inside on_macos so a Linux install does not require macOS.
+  on_macos do
+    depends_on macos: :sequoia
+  end
+
+  # Fully static musl binaries (no Swift runtime, no glibc), built by
+  # Scripts/release-linux.sh. on_intel is x86_64, on_arm is aarch64.
+  on_linux do
+    on_arm do
+      url "@LINUX_ARM_URL@"
+      sha256 "@LINUX_ARM_SHA256@"
+    end
+    on_intel do
+      url "@LINUX_INTEL_URL@"
+      sha256 "@LINUX_INTEL_SHA256@"
+    end
+  end
 
   def install
     bin.install "post"
-    # `postd` is the same binary; started under that name it takes the
-    # daemon's commands (`postd start`, `postd run`, …).
+    # The Linux tarball already contains this symlink for people who unpack it
+    # by hand. The macOS zip does not. Drop a staged symlink and create one in
+    # the prefix, so both archives install the same way.
+    rm "postd" if File.symlink?("postd")
     bin.install_symlink "post" => "postd"
   end
 
   def caveats
-    <<~EOS
-      Post requires server credentials before use. Store them in the Keychain
-      (you will be prompted for the password):
+    if OS.mac?
+      <<~EOS
+        Post requires server credentials before use. Store them in the Keychain
+        (you will be prompted for the password):
 
-         post credential set --server <server-id> --host <host> --port 993 --username <user>
+           post credential set --server <server-id> --host <host> --port 993 --username <user>
 
-      Then start the daemon at login with
+        Then start the daemon at login with
 
-         brew services start post
+           brew services start post
 
-      or for this session only with `post daemon start`. Use one of these or a
-      Launch Agent of your own, not both. `postd` is a link to `post`, so
-      Launch Agents that run `postd` keep working.
+        or for this session only with `post daemon start`. Use one of these or a
+        Launch Agent of your own, not both. `postd` is a link to `post`, so
+        Launch Agents that run `postd` keep working.
 
-      Without ~/.post.json, servers are discovered from the Keychain. If you
-      have ~/.post.json, add the server id there first (e.g. "<server-id>": {})
-      before running `post credential set`. See GitHub for advanced settings.
+        Without ~/.post.json, servers are discovered from the Keychain. If you
+        have ~/.post.json, add the server id there first (e.g. "<server-id>": {})
+        before running `post credential set`. See GitHub for advanced settings.
 
-      Passwords in ~/.post.json keep working, but move them into the Keychain
-      with `post credential import` (the daemon must be running). It keeps the
-      old file as ~/.post.json.bak; delete that once you have checked the result.
-    EOS
+        Passwords in ~/.post.json keep working, but move them into the Keychain
+        with `post credential import` (the daemon must be running). It keeps the
+        old file as ~/.post.json.bak; delete that once you have checked the result.
+      EOS
+    else
+      <<~EOS
+        Post requires server credentials before use. On Linux they live in an
+        encrypted file (mode 0600) under $XDG_DATA_HOME/post, or ~/.local/share/post,
+        not in a keychain. Store them with:
+
+           post credential set --server <server-id> --host <host> --port 993 --username <user>
+
+        Then start the daemon with
+
+           brew services start post
+
+        or for this session only with `post daemon start`. `postd` is a link to
+        `post`. See Documentation/Linux.md for a dedicated service user.
+      EOS
+    end
   end
 
   service do

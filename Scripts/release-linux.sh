@@ -1,0 +1,234 @@
+#!/bin/bash
+# Builds a fully static Linux `post` for one architecture with the Swift
+# Static Linux SDK (musl), packs post-<version>-linux-<arch>.tar.gz with `post`
+# and a `postd` symlink, and uploads it to the GitHub release.
+#
+# The Release binaries workflow runs this for x86_64 and aarch64 when a release
+# is published. It does not sign with a Developer ID and it does not use the
+# `release` environment's secrets. The workflow attests the tarball between
+# POST_STAGE=build and POST_STAGE=upload, the same way it attests the macOS zip,
+# and with POST_SKIP_NOTES=1 so Scripts/release-notes.sh can record every
+# checksum in one later edit.
+# Scripts/release-binaries.sh stays the macOS-only fallback.
+#
+# Safe to re-run: a release that already has the tarball is left alone, because
+# a rebuild would change its sha256 under a formula that may already point at
+# it. The upload never replaces an existing tarball either. FORCE=1 rebuilds
+# and replaces it; run release-homebrew.sh again afterwards.
+#
+# Environment:
+#   POST_LINUX_ARCH     x86_64 or aarch64. Required.
+#   POST_SWIFT_SDK      Swift SDK id (default <arch>-swift-linux-musl).
+#   POST_STATIC_SDK_URL Bundle URL, used when that SDK is not installed yet.
+#   POST_STATIC_SDK_CHECKSUM
+#                       sha256 of that bundle. Required together with the URL.
+#   POST_SWIFT_SDKS_PATH  Directory swift sdk install / swift build should use.
+#   POST_CACHE_PATH     SwiftPM cache directory.
+#   POST_BUILD_DIR      Scratch path (default $TMPDIR/post-linux-release).
+#   POST_DIST           Directory the tarball is written to (default
+#                       $POST_BUILD_DIR/dist).
+#   POST_STAGE          all (default), build, or upload. build stops before the
+#                       upload and writes tarball= and sha256= to $GITHUB_OUTPUT
+#                       when that is set. upload uploads POST_TARBALL.
+#   POST_TARBALL        For POST_STAGE=upload: the tarball to upload.
+#   POST_SKIP_NOTES=1   Upload without editing the release notes. The workflow
+#                       sets this; Scripts/release-notes.sh writes every
+#                       checksum afterwards, in one edit.
+#   POST_SKIP_RELEASE_CHECK=1
+#                       Build even without asking GitHub whether the asset is
+#                       already there (the workflow checks on the host, then
+#                       builds inside a container that has no `gh`).
+#   FORCE=1             Rebuild and replace a tarball the release already has.
+#   DRY_RUN=1           Build and pack, but write nothing to GitHub.
+#
+# The Static Linux SDK needs a swift.org toolchain of the same Swift version
+# (6.4), not the toolchain shipped with Xcode.
+
+source "$(dirname "$0")/release-lib.sh"
+
+REPO="Cocoanetics/Post"
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+ARCH="${POST_LINUX_ARCH:-}"
+SDK="${POST_SWIFT_SDK:-${ARCH}-swift-linux-musl}"
+SCRATCH="${POST_BUILD_DIR:-${TMPDIR:-/tmp}/post-linux-release}"
+DIST="${POST_DIST:-$SCRATCH/dist}"
+FORCE="${FORCE:-0}"
+TARBALL_NAME="post-$VERSION-linux-$ARCH.tar.gz"
+
+fail() { echo "error: $*" >&2; exit 1; }
+
+case "$ARCH" in
+    x86_64) file_arch="x86-64" ;;
+    aarch64) file_arch="aarch64" ;;
+    *) fail "POST_LINUX_ARCH must be x86_64 or aarch64, not '${ARCH:-}'." ;;
+esac
+
+STAGE="${POST_STAGE:-all}"
+case "$STAGE" in
+    all | build | upload) ;;
+    *) fail "POST_STAGE must be all, build or upload, not '$STAGE'." ;;
+esac
+
+# Uploads $TARBALL to the release. A local run also notes $SHA. The workflow
+# sets POST_SKIP_NOTES=1 and lets the single notes job write every checksum.
+upload_tarball() {
+    if [[ "$DRY_RUN" == 1 ]]; then
+        echo "[dry run] would upload $TARBALL_NAME to $REPO release $TAG"
+        return 0
+    fi
+    # Without --clobber, GitHub refuses a second asset of the same name, so if
+    # another run uploaded the tarball while this one was building, this upload
+    # fails and the release keeps the first tarball and its sha256.
+    local upload_flags=()
+    [[ "$FORCE" == 1 ]] && upload_flags=(--clobber)
+    if ! gh release upload "$TAG" "$TARBALL" -R "$REPO" ${upload_flags[@]+"${upload_flags[@]}"}; then
+        if grep -qxF "$TARBALL_NAME" <<<"$(gh release view "$TAG" -R "$REPO" --json assets --jq '.assets[].name')"; then
+            echo "Another run uploaded $TARBALL_NAME to $TAG first; keeping that one (FORCE=1 replaces it)"
+            return 0
+        fi
+        fail "could not upload $TARBALL_NAME to $TAG"
+    fi
+    if [[ "${POST_SKIP_NOTES:-0}" == 1 ]]; then
+        echo "Uploaded $TARBALL_NAME to $TAG ($SHA); checksums are recorded by the notes job"
+        return 0
+    fi
+    note_release_sha "$REPO" "$TAG" "$TARBALL_NAME" "$SHA"
+    echo "Uploaded $TARBALL_NAME to $TAG ($SHA)"
+}
+
+if [[ "$STAGE" == upload ]]; then
+    TARBALL="${POST_TARBALL:-}"
+    [[ -n "$TARBALL" && -f "$TARBALL" ]] || fail "POST_STAGE=upload needs POST_TARBALL, the archive to upload ('$TARBALL' is not a file)."
+    [[ "$(basename "$TARBALL")" == "$TARBALL_NAME" ]] || fail "POST_TARBALL must be named $TARBALL_NAME, not $(basename "$TARBALL")."
+    SHA=$(sha256_file "$TARBALL")
+    upload_tarball
+    exit 0
+fi
+
+if [[ "${POST_SKIP_RELEASE_CHECK:-0}" != 1 ]]; then
+    release_assets=""
+    if release_assets=$(gh release view "$TAG" -R "$REPO" --json assets --jq '.assets[].name' 2>/dev/null); then
+        if grep -qxF "$TARBALL_NAME" <<<"$release_assets" && [[ "$FORCE" != 1 ]]; then
+            echo "Release $TAG already has $TARBALL_NAME (FORCE=1 replaces it)"
+            exit 0
+        fi
+    elif [[ "$DRY_RUN" != 1 ]]; then
+        fail "there is no GitHub release $TAG in $REPO to upload to."
+    else
+        echo "[dry run] no GitHub release $TAG in $REPO yet; building anyway"
+    fi
+fi
+
+umask 022
+mkdir -p "$SCRATCH" "$DIST" "${HOME:-/tmp}"
+[[ -n "${POST_SWIFT_SDKS_PATH:-}" ]] && mkdir -p "$POST_SWIFT_SDKS_PATH"
+[[ -n "${POST_CACHE_PATH:-}" ]] && mkdir -p "$POST_CACHE_PATH"
+TARBALL="$DIST/$TARBALL_NAME"
+
+# The version plugin reads .version before `git describe`. Pin it to the
+# release version so the binary reports exactly that, and restore the tree after.
+version_file="$ROOT/.version"
+version_backup=""
+if [[ -e "$version_file" ]]; then
+    version_backup=$(mktemp)
+    cp "$version_file" "$version_backup"
+fi
+restore_version() {
+    if [[ -n "$version_backup" ]]; then
+        mv "$version_backup" "$version_file"
+    else
+        rm -f "$version_file"
+    fi
+}
+trap restore_version EXIT
+printf '%s' "$VERSION" >"$version_file"
+
+# A container running as root sees a workspace owned by the runner as dubious.
+# Set this for child processes only; don't write the caller's gitconfig.
+export GIT_CONFIG_COUNT=1
+export GIT_CONFIG_KEY_0=safe.directory
+export GIT_CONFIG_VALUE_0="$ROOT"
+
+swift_version_out=$(swift --version 2>&1 || true)
+printf '%s\n' "$swift_version_out" | "$ROOT/Scripts/check-swift-version.sh" 6.4
+if [[ "$swift_version_out" == *"swiftlang-"* ]]; then
+    fail "the Static Linux SDK needs a swift.org toolchain, and this swift is Apple's (Xcode). Install Swift 6.4 from swift.org, or let the Release binaries workflow build the Linux archives."
+fi
+
+sdk_args=()
+[[ -n "${POST_SWIFT_SDKS_PATH:-}" ]] && sdk_args+=(--swift-sdks-path "$POST_SWIFT_SDKS_PATH")
+if ! swift sdk list ${sdk_args[@]+"${sdk_args[@]}"} 2>/dev/null | grep -F "$SDK" >/dev/null; then
+    [[ -n "${POST_STATIC_SDK_URL:-}" && -n "${POST_STATIC_SDK_CHECKSUM:-}" ]] \
+        || fail "Swift SDK $SDK is not installed. Set POST_STATIC_SDK_URL and POST_STATIC_SDK_CHECKSUM (see Scripts/README.md), or install it with \`swift sdk install\`."
+    swift sdk install ${sdk_args[@]+"${sdk_args[@]}"} "$POST_STATIC_SDK_URL" --checksum "$POST_STATIC_SDK_CHECKSUM"
+fi
+swift sdk list ${sdk_args[@]+"${sdk_args[@]}"} | grep -F "$SDK" >/dev/null \
+    || fail "Swift SDK $SDK is still not available after install."
+
+# `--product post` builds the CLI and the library it links, not SwiftMail's
+# demo executables. Those demos depend on swift-dotenv, which imports Glibc
+# unconditionally and does not compile for musl.
+build=(swift build -c release --product post --package-path "$ROOT" --scratch-path "$SCRATCH" --swift-sdk "$SDK")
+[[ -n "${POST_SWIFT_SDKS_PATH:-}" ]] && build+=(--swift-sdks-path "$POST_SWIFT_SDKS_PATH")
+[[ -n "${POST_CACHE_PATH:-}" ]] && build+=(--cache-path "$POST_CACHE_PATH")
+"${build[@]}"
+bin_dir=$("${build[@]}" --show-bin-path)
+built="$bin_dir/post"
+[[ -x "$built" ]] || fail "the build produced no $built"
+
+# swift:6.4.2-jammy does not ship file(1). The release workflow installs it
+# before this script. Without it, still pack the tarball: dying here would
+# throw away the static build, and the runner smoke step checks the binary.
+if command -v file >/dev/null 2>&1; then
+    file_out=$(file "$built")
+    echo "$file_out"
+    [[ "$file_out" == *"ELF"* && "$file_out" == *"statically linked"* && "$file_out" == *"$file_arch"* ]] \
+        || fail "expected a static $file_arch ELF, got: $file_out"
+else
+    echo "file(1) is not installed, so this script is not checking that $built is a static $file_arch ELF. The release workflow installs file and checks the binary on the runner."
+fi
+if command -v ldd >/dev/null 2>&1; then
+    ldd_out=$(ldd "$built" 2>&1 || true)
+    [[ "$ldd_out" == *"not a dynamic executable"* ]] \
+        || fail "expected a fully static binary, ldd says: $ldd_out"
+fi
+
+# The binary runs here when the host architecture matches (each release job
+# builds its own architecture). A cross-built binary cannot be executed.
+if "$built" --version >/dev/null 2>&1; then
+    reported=$("$built" --version)
+    [[ "$reported" == "$VERSION" ]] || fail "the binary reports version '$reported', expected '$VERSION'"
+else
+    echo "Not executing $built here; the release workflow runs it in a container of this architecture."
+fi
+
+stage="$SCRATCH/stage"
+rm -rf "$stage"
+mkdir -p "$stage"
+cp "$built" "$stage/post"
+chmod 755 "$stage/post"
+ln -s post "$stage/postd"
+rm -f "$TARBALL"
+tar -C "$stage" -czf "$TARBALL" post postd
+chmod 644 "$TARBALL"
+listing=$(tar -tvzf "$TARBALL")
+echo "$listing"
+grep -q 'postd -> post' <<<"$listing" || grep -q 'postd -> ./post' <<<"$listing" \
+    || fail "the tarball has no postd symlink to post"
+SHA=$(sha256_file "$TARBALL")
+
+echo "$TARBALL"
+echo "sha256: $SHA"
+
+if [[ "$STAGE" == build ]]; then
+    if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
+        {
+            echo "tarball=$TARBALL"
+            echo "sha256=$SHA"
+        } >>"$GITHUB_OUTPUT"
+    fi
+    echo "Built $TARBALL_NAME; not uploading it (POST_STAGE=build)"
+    exit 0
+fi
+
+upload_tarball
