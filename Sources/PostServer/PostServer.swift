@@ -1758,7 +1758,9 @@ public actor PostServer {
     private static func homeDirectory(forUsername username: String) -> String? {
         username.withCString { name in
             var bufSize = 16_384
-            let suggested = sysconf(_SC_GETPW_R_SIZE_MAX)
+            // Darwin imports this name as Int32. Glibc and Musl import it as
+            // Int, while sysconf takes Int32 on every platform.
+            let suggested = sysconf(CInt(_SC_GETPW_R_SIZE_MAX))
             if suggested > 0 {
                 bufSize = Int(suggested)
             }
