@@ -34,6 +34,84 @@ jobs:
       - name: Build (release)
         run: swift build -c release
 
+  build-linux-musl:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      # Keep the toolchain and SDK pins in sync with release-binaries.yml.
+      POST_LINUX_ARCH: x86_64
+      POST_SWIFT_SDK: x86_64-swift-linux-musl
+      POST_STATIC_SDK_URL: https://download.swift.org/swift-6.4.2-release/static-sdk/swift-6.4.2-RELEASE/swift-6.4.2-RELEASE_static-linux-0.1.0.artifactbundle.tar.gz
+      POST_STATIC_SDK_CHECKSUM: 3786b179936d9cc9e266dd506bd1654176358d7b25288e243359f4d17cc4dc5a
+      # Distinct from the version plugin's 0.0.0 fallback, so a broken pin fails.
+      RELEASE_VERSION: 0.0.0-ci
+
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Cache Static Linux SDK
+        uses: actions/cache@a7833574556fa59680c1b7cb190c1735db73ebf0 # v5.0.0
+        with:
+          path: ${{ runner.temp }}/sdks
+          key: linux-musl-sdk-${{ env.POST_STATIC_SDK_CHECKSUM }}
+
+      - name: Cache musl build
+        uses: actions/cache@a7833574556fa59680c1b7cb190c1735db73ebf0 # v5.0.0
+        with:
+          path: |
+            ${{ runner.temp }}/build
+            ${{ runner.temp }}/cache
+          key: linux-musl-x86_64-6.4.2-${{ env.POST_STATIC_SDK_CHECKSUM }}-${{ hashFiles('Package.swift', 'Package.resolved', 'Scripts/release-linux.sh') }}-${{ github.sha }}
+          restore-keys: |
+            linux-musl-x86_64-6.4.2-${{ env.POST_STATIC_SDK_CHECKSUM }}-${{ hashFiles('Package.swift', 'Package.resolved', 'Scripts/release-linux.sh') }}-
+
+      # Use the release path so musl compile failures surface before tagging.
+      # Keep all generated files on the temp mount, outside the checkout.
+      # Match the host runner's ownership so cache save can read module caches
+      # and restored Git checkouts keep the same owner. file(1) runs on the host.
+      - name: Build static binary
+        run: |
+          docker run --rm --entrypoint bash \
+            --user "$(id -u):$(id -g)" \
+            -v "$GITHUB_WORKSPACE:/src" \
+            -v "$RUNNER_TEMP:/runner-temp" \
+            -w /src \
+            -e HOME=/runner-temp/home \
+            -e POST_STAGE=build \
+            -e POST_SKIP_RELEASE_CHECK=1 \
+            -e "POST_LINUX_ARCH=$POST_LINUX_ARCH" \
+            -e "POST_SWIFT_SDK=$POST_SWIFT_SDK" \
+            -e "POST_STATIC_SDK_URL=$POST_STATIC_SDK_URL" \
+            -e "POST_STATIC_SDK_CHECKSUM=$POST_STATIC_SDK_CHECKSUM" \
+            -e POST_BUILD_DIR=/runner-temp/build \
+            -e POST_DIST=/runner-temp \
+            -e POST_SWIFT_SDKS_PATH=/runner-temp/sdks \
+            -e POST_CACHE_PATH=/runner-temp/cache \
+            swift:6.4.2-jammy \
+            Scripts/release-linux.sh "$RELEASE_VERSION"
+
+      - name: Run in plain containers
+        run: |
+          work="$RUNNER_TEMP/smoke"
+          mkdir -p "$work"
+          tar -xzf "$RUNNER_TEMP/post-${RELEASE_VERSION}-linux-${POST_LINUX_ARCH}.tar.gz" -C "$work"
+          file "$work/post" | tee "$RUNNER_TEMP/post.file"
+          grep -q 'statically linked' "$RUNNER_TEMP/post.file"
+          [[ -L "$work/postd" && "$(readlink "$work/postd")" == post ]]
+          for image in debian:12-slim alpine; do
+            got=$(docker run --rm -v "$work/post:/post:ro" "$image" /post --version | tr -d '\r')
+            if [[ "$got" != "$RELEASE_VERSION" ]]; then
+              echo "::error::$image: post --version printed '$got', expected '$RELEASE_VERSION'"
+              exit 1
+            fi
+            echo "$image: $got"
+          done
+
   build-linux:
     runs-on: ubuntu-latest
     container: swift:6.4.2-jammy
