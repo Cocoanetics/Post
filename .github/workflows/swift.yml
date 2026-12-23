@@ -46,8 +46,8 @@ jobs:
       POST_SWIFT_SDK: x86_64-swift-linux-musl
       POST_STATIC_SDK_URL: https://download.swift.org/swift-6.4.2-release/static-sdk/swift-6.4.2-RELEASE/swift-6.4.2-RELEASE_static-linux-0.1.0.artifactbundle.tar.gz
       POST_STATIC_SDK_CHECKSUM: 3786b179936d9cc9e266dd506bd1654176358d7b25288e243359f4d17cc4dc5a
-      # A synthetic version lets the release script build any PR without a tag.
-      RELEASE_VERSION: 0.0.0
+      # Distinct from the version plugin's 0.0.0 fallback, so a broken pin fails.
+      RELEASE_VERSION: 0.0.0-ci
 
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -55,13 +55,13 @@ jobs:
           persist-credentials: false
 
       - name: Cache Static Linux SDK
-        uses: actions/cache@v4
+        uses: actions/cache@a7833574556fa59680c1b7cb190c1735db73ebf0 # v5.0.0
         with:
           path: ${{ runner.temp }}/sdks
           key: linux-musl-sdk-${{ env.POST_STATIC_SDK_CHECKSUM }}
 
       - name: Cache musl build
-        uses: actions/cache@v4
+        uses: actions/cache@a7833574556fa59680c1b7cb190c1735db73ebf0 # v5.0.0
         with:
           path: |
             ${{ runner.temp }}/build
@@ -72,9 +72,12 @@ jobs:
 
       # Use the release path so musl compile failures surface before tagging.
       # Keep all generated files on the temp mount, outside the checkout.
+      # Match the host runner's ownership so cache save can read module caches
+      # and restored Git checkouts keep the same owner. file(1) runs on the host.
       - name: Build static binary
         run: |
           docker run --rm --entrypoint bash \
+            --user "$(id -u):$(id -g)" \
             -v "$GITHUB_WORKSPACE:/src" \
             -v "$RUNNER_TEMP:/runner-temp" \
             -w /src \
@@ -90,7 +93,7 @@ jobs:
             -e POST_SWIFT_SDKS_PATH=/runner-temp/sdks \
             -e POST_CACHE_PATH=/runner-temp/cache \
             swift:6.4.2-jammy \
-            -c 'set -euo pipefail; apt-get update -qq; apt-get install -y -qq file; exec bash Scripts/release-linux.sh "$1"' _ "$RELEASE_VERSION"
+            Scripts/release-linux.sh "$RELEASE_VERSION"
 
       - name: Run in plain containers
         run: |
