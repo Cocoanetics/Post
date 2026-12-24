@@ -94,13 +94,10 @@ final class RemoteAdminTests: XCTestCase {
         return socketPath
     }
 
-    /// The server on a real HTTP port on loopback, as `httpPort` serves it; with remote admin
-    /// the daemon's gate (`authorizeHTTPRequest`) in front.
+    /// The server on a real HTTP port on loopback, set up by the daemon's own code: `gated` as
+    /// with `remoteAdmin`, else as without.
     private func startHTTP(for server: PostServer, gated: Bool) async throws -> URL {
-        let transport = HTTPSSETransport(server: server, host: "127.0.0.1", port: 0)
-        if gated {
-            transport.authorizationHandler = { token in server.authorizeHTTPRequest(token: token) }
-        }
+        let transport = PostDaemon.Start.httpTransport(server: server, host: "127.0.0.1", port: 0, remoteAdmin: gated)
         try await transport.start()
         transports.append(transport)
         return URL(string: "http://127.0.0.1:\(transport.port)/mcp")!

@@ -181,12 +181,7 @@ extension PostDaemon {
                 daemonLogger.info("MCP Unix socket listening on \(socketPath)")
 
                 if let httpPort = configuration.httpPort {
-                    let httpTransport = HTTPSSETransport(server: server, port: httpPort)
-                    if configuration.remoteAdmin {
-                        // Remote admin puts this port within reach of other machines: no request
-                        // without a valid key gets to a tool, even while no API key exists (#82).
-                        httpTransport.authorizationHandler = { token in server.authorizeHTTPRequest(token: token) }
-                    }
+                    let httpTransport = httpTransport(server: server, port: httpPort, remoteAdmin: configuration.remoteAdmin)
                     try await httpTransport.start()
                     transports.append(httpTransport)
                     daemonLogger.info("MCP HTTP+SSE transport listening on http://\(ProcessInfo.processInfo.hostName):\(httpTransport.port)/sse")
@@ -242,6 +237,19 @@ extension PostDaemon {
                 daemonLogger.error("postd failed: \(String(describing: error))")
                 throw error
             }
+        }
+
+        /// The HTTP+SSE transport of `httpPort`. Remote admin puts the port within reach of other
+        /// machines, so with it no request without a valid key gets to a tool, even while no API
+        /// key exists (#82).
+        static func httpTransport(
+            server: PostServer, host: String = ProcessInfo.processInfo.hostName, port: Int, remoteAdmin: Bool
+        ) -> HTTPSSETransport {
+            let transport = HTTPSSETransport(server: server, host: host, port: port)
+            if remoteAdmin {
+                transport.authorizationHandler = { token in server.authorizeHTTPRequest(token: token) }
+            }
+            return transport
         }
 
         private static var daemonLogURL: URL {
