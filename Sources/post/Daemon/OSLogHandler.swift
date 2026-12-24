@@ -4,6 +4,7 @@ import Logging
 #if canImport(OSLog)
 
 @preconcurrency import OSLog
+import PostServer
 
 /// A swift-log backend that routes all log messages to Apple's unified logging system (Console.app).
 ///
@@ -49,15 +50,8 @@ struct OSLogHandler: Logging.LogHandler {
     }
 
     func log(event: Logging.LogEvent) {
-        let osLogType: OSLogType = switch event.level {
-        case .trace, .debug: .debug
-        case .info, .notice: .info
-        case .warning: .default
-        case .error: .error
-        case .critical: .fault
-        }
-
-        os_log("%{public}@", log: osLog, type: osLogType, event.message.description)
+        // The mapping PostServer defines, so `.notice` (the audit log) is kept on disk.
+        os_log("%{public}@", log: osLog, type: event.level.osLogType, event.message.description)
     }
 }
 
