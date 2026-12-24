@@ -249,11 +249,22 @@ Scoped API keys limit which servers (and whether IMAP and/or SMTP) an MCP client
 
 ```bash
 post api-key create --servers work --scopes imap,smtp   # prints the token once
-post api-key list
+post api-key list                                       # tokens, with each key's ID
 post api-key delete --token xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx
+post api-key delete --id key-xxxxxxxxxxxx               # the same, by the ID
 ```
 
 A new key works, and a deleted key is refused, from the very next request. Once any key exists, every MCP client — the `post` CLI included — must send one (`--token`, `POST_API_KEY` or `.env`); managing keys and credentials needs none, since the daemon authorizes it on the caller's user.
+
+### Admin Keys
+
+An admin key is the credential for managing the daemon from another machine over HTTPS. This version does not accept management over HTTP yet; see [Remote admin](Daemon.md#remote-admin). Like the commands above, these work only over the daemon's local socket.
+
+```bash
+post admin-key create --label laptop      # prints the key once; the daemon keeps only its hash
+post admin-key list                       # IDs, dates and labels, never the keys
+post admin-key delete --id admin-xxxxxxxxxxxx
+```
 
 ### Drafting & Sending
 

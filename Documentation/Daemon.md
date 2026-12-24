@@ -92,6 +92,8 @@ Each key is a **server ID** — a short name you'll use with `--server` in the C
 | `httpPort` | `Int` | — | Enable HTTP+SSE transport on this port (in addition to the socket and Bonjour) |
 | `socketPath` | `String` | see [Unix socket](#unix-socket-always-on) | Where the daemon's Unix socket lives; an absolute path or one starting with `~/` |
 | `adminGroup` | `String` or `Int` | — | A group (name or ID) whose members may manage API keys and credentials over the socket; the socket is then created `0660` with this group (see [Managing API keys and credentials](#managing-api-keys-and-credentials)) |
+| `remoteAdmin` | `Bool` | `false` | Require a valid key for every HTTP request, and prepare managing the daemon with an admin key over HTTPS, which this version does not accept yet (see [Remote admin](#remote-admin)) |
+| `trustedProxies` | `[String]` | `[]` | IP addresses or CIDR ranges of the TLS-terminating reverse proxies in front of `httpPort` (see [Remote admin](#remote-admin)) |
 
 ## IMAP Connections
 
@@ -264,6 +266,11 @@ browser sign-in itself, and sends only the result.
   root, so nobody else can put a socket in its place. The default folders pass. Before sending
   anything, the CLI checks that the socket file belongs to the current user or root, so a socket
   planted by another user never receives a password.
+- **Audit log.** Every management call is logged, admitted or refused: who made it, from where,
+  and what it did, never a password, token or key. On macOS the lines stay on disk:
+  `log show --last 7d --predicate 'subsystem == "com.cocoanetics.Post" AND category == "Audit"'`.
+  On Linux they go to stderr with the daemon's other output (`journalctl -u postd`), under
+  `com.cocoanetics.Post.Audit`.
 
 ### Trust model
 
@@ -292,6 +299,39 @@ group does not exist.
 The CLI checks that the socket belongs to the current user or root. A group member's CLI
 therefore refuses a socket owned by another, non-root daemon user; run the CLI as the daemon's
 user (`sudo -u post -H post …`) in that case.
+
+### Remote admin
+
+> **Not usable yet.** This version refuses every management call over HTTP. To accept one, the
+> daemon has to see that it came over HTTPS through your proxy, which SwiftMCP does not let it
+> read from a request yet ([SwiftMCP#381](https://github.com/Cocoanetics/SwiftMCP/issues/381)).
+> The settings and admin keys below can be set up already.
+
+Remote admin is for running Post as a server and managing its keys and logins from another
+machine. It is off by default: `httpPort` alone never exposes management.
+
+```json
+{ "httpPort": 8025, "remoteAdmin": true, "trustedProxies": ["127.0.0.1", "::1"] }
+```
+
+- **An admin key, not an API key.** Managing over HTTPS takes an admin key as the bearer token;
+  no API key grants it. `post admin-key create --label laptop` on the daemon's machine makes one
+  and shows it once, since the daemon keeps only its hash. Admin keys are made, listed and
+  deleted only over the socket, and give no access to mail.
+- **HTTPS through a proxy you name.** The daemon has no TLS of its own. A reverse proxy listed in
+  `trustedProxies` (IP addresses or CIDR ranges) provides it. The proxy must set
+  `X-Forwarded-Proto` and `X-Forwarded-For` itself, not pass on what the client sent; in nginx,
+  `proxy_set_header X-Forwarded-Proto $scheme;` and
+  `proxy_set_header X-Forwarded-For $remote_addr;`.
+- **Every HTTP request needs a key.** With `remoteAdmin` the HTTP port refuses a request without
+  a valid API key or admin key, even while no API key exists. This already applies. The socket
+  and TCP/Bonjour work as before.
+- **No secrets back out.** A remote admin's listing of API keys has their IDs but no tokens; a
+  new key's token is returned once, when it is made. To store a login it must send the password:
+  the daemon never fills in the one from `~/.post.json`, which would go to whatever host the
+  request names. `post credential import` stays on the daemon's machine.
+
+Both settings take effect when the daemon restarts, not on `reload`.
 
 ## Transports
 
@@ -328,7 +368,7 @@ Enable with `httpPort` in the config. Useful for:
 }
 ```
 
-The SSE endpoint is available at `http://<hostname>:<port>/sse`.
+The SSE endpoint is available at `http://<hostname>:<port>/sse`. Requests need an API key once one exists, and always with [`remoteAdmin`](#remote-admin).
 
 ## Linux (systemd)
 
