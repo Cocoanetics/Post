@@ -3,9 +3,14 @@
 # Static Linux SDK (musl), packs post-<version>-linux-<arch>.tar.gz with `post`
 # and a `postd` symlink, and uploads it to the GitHub release.
 #
+# That `post` is stripped. The debug info and symbol table of the same build go
+# into post-<version>-linux-<arch>.debug.tar.gz as post.debug, the file `post`
+# names in its .gnu_debuglink section. With it, lldb, gdb and llvm-symbolizer
+# turn the addresses of a crash back into functions and source lines.
+#
 # The Release binaries workflow runs this for x86_64 and aarch64 when a release
 # is published. It does not sign with a Developer ID and it does not use the
-# `release` environment's secrets. The workflow attests the tarball between
+# `release` environment's secrets. The workflow attests both tarballs between
 # POST_STAGE=build and POST_STAGE=upload, the same way it attests the macOS zip,
 # and with POST_SKIP_NOTES=1 so Scripts/release-notes.sh can record every
 # checksum in one later edit.
@@ -14,7 +19,7 @@
 # Safe to re-run: a release that already has the tarball is left alone, because
 # a rebuild would change its sha256 under a formula that may already point at
 # it. The upload never replaces an existing tarball either. FORCE=1 rebuilds
-# and replaces it; run release-homebrew.sh again afterwards.
+# and replaces both tarballs; run release-homebrew.sh again afterwards.
 #
 # Environment:
 #   POST_LINUX_ARCH     x86_64 or aarch64. Required.
@@ -28,12 +33,14 @@
 #   POST_SWIFT_SDKS_PATH  Directory swift sdk install / swift build should use.
 #   POST_CACHE_PATH     SwiftPM cache directory.
 #   POST_BUILD_DIR      Scratch path (default $TMPDIR/post-linux-release).
-#   POST_DIST           Directory the tarball is written to (default
+#   POST_DIST           Directory the tarballs are written to (default
 #                       $POST_BUILD_DIR/dist).
 #   POST_STAGE          all (default), build, or upload. build stops before the
-#                       upload and writes tarball= and sha256= to $GITHUB_OUTPUT
-#                       when that is set. upload uploads POST_TARBALL.
+#                       upload and writes tarball=, debug_tarball= and sha256=
+#                       to $GITHUB_OUTPUT when that is set. upload uploads
+#                       POST_TARBALL and POST_DEBUG_TARBALL.
 #   POST_TARBALL        For POST_STAGE=upload: the tarball to upload.
+#   POST_DEBUG_TARBALL  For POST_STAGE=upload: the debug tarball of that build.
 #   POST_SKIP_NOTES=1   Upload without editing the release notes. The workflow
 #                       sets this; Scripts/release-notes.sh writes every
 #                       checksum afterwards, in one edit.
@@ -41,7 +48,7 @@
 #                       Build even without asking GitHub whether the asset is
 #                       already there (the workflow checks on the host, then
 #                       builds inside a container that has no `gh`).
-#   FORCE=1             Rebuild and replace a tarball the release already has.
+#   FORCE=1             Rebuild and replace the tarballs the release already has.
 #   DRY_RUN=1           Build and pack, but write nothing to GitHub.
 #
 # The Static Linux SDK needs a swift.org toolchain of the same Swift version
@@ -57,6 +64,7 @@ SCRATCH="${POST_BUILD_DIR:-${TMPDIR:-/tmp}/post-linux-release}"
 DIST="${POST_DIST:-$SCRATCH/dist}"
 FORCE="${FORCE:-0}"
 TARBALL_NAME="post-$VERSION-linux-$ARCH.tar.gz"
+DEBUG_TARBALL_NAME="post-$VERSION-linux-$ARCH.debug.tar.gz"
 
 fail() { echo "error: $*" >&2; exit 1; }
 
@@ -72,39 +80,58 @@ case "$STAGE" in
     *) fail "POST_STAGE must be all, build or upload, not '$STAGE'." ;;
 esac
 
-# Uploads $TARBALL to the release. A local run also notes $SHA. The workflow
-# sets POST_SKIP_NOTES=1 and lets the single notes job write every checksum.
-upload_tarball() {
+# Uploads $DEBUG_TARBALL and $TARBALL to the release. A local run also notes
+# their checksums. The workflow sets POST_SKIP_NOTES=1 and lets the single notes
+# job write every checksum.
+#
+# The debug tarball goes first. Once a release has the tarball, a re-run builds
+# nothing, so debug info that failed to upload after it would be lost for good:
+# a rebuild is a different binary, which other debug info doesn't describe.
+upload_tarballs() {
     if [[ "$DRY_RUN" == 1 ]]; then
-        echo "[dry run] would upload $TARBALL_NAME to $REPO release $TAG"
+        echo "[dry run] would upload $DEBUG_TARBALL_NAME and $TARBALL_NAME to $REPO release $TAG"
         return 0
     fi
+    local uploaded
+    uploaded=$(gh release view "$TAG" -R "$REPO" --json assets --jq '.assets[].name') \
+        || fail "could not list what release $TAG already has"
+    if [[ "$FORCE" != 1 ]] && grep -qxF "$TARBALL_NAME" <<<"$uploaded"; then
+        echo "Another run uploaded $TARBALL_NAME to $TAG first; keeping that one (FORCE=1 replaces it)"
+        return 0
+    fi
+    # Replace a debug tarball that is there without its tarball: a run that
+    # stopped between the two uploads left it, and nobody can get its binary.
+    gh release upload "$TAG" "$DEBUG_TARBALL" -R "$REPO" --clobber \
+        || fail "could not upload $DEBUG_TARBALL_NAME to $TAG"
     # Without --clobber, GitHub refuses a second asset of the same name, so if
-    # another run uploaded the tarball while this one was building, this upload
-    # fails and the release keeps the first tarball and its sha256.
+    # another run uploaded the tarball since the check above, this upload fails
+    # and the release keeps the first tarball and its sha256.
     local upload_flags=()
     [[ "$FORCE" == 1 ]] && upload_flags=(--clobber)
     if ! gh release upload "$TAG" "$TARBALL" -R "$REPO" ${upload_flags[@]+"${upload_flags[@]}"}; then
         if grep -qxF "$TARBALL_NAME" <<<"$(gh release view "$TAG" -R "$REPO" --json assets --jq '.assets[].name')"; then
-            echo "Another run uploaded $TARBALL_NAME to $TAG first; keeping that one (FORCE=1 replaces it)"
-            return 0
+            fail "another run uploaded $TARBALL_NAME to $TAG at the same time. The release keeps that one, but $DEBUG_TARBALL_NAME there may belong to this build instead. FORCE=1 replaces both."
         fi
         fail "could not upload $TARBALL_NAME to $TAG"
     fi
     if [[ "${POST_SKIP_NOTES:-0}" == 1 ]]; then
-        echo "Uploaded $TARBALL_NAME to $TAG ($SHA); checksums are recorded by the notes job"
+        echo "Uploaded $TARBALL_NAME ($SHA) and $DEBUG_TARBALL_NAME ($DEBUG_SHA) to $TAG; checksums are recorded by the notes job"
         return 0
     fi
-    note_release_sha "$REPO" "$TAG" "$TARBALL_NAME" "$SHA"
-    echo "Uploaded $TARBALL_NAME to $TAG ($SHA)"
+    note_release_shas "$REPO" "$TAG" "$TARBALL_NAME" "$SHA" "$DEBUG_TARBALL_NAME" "$DEBUG_SHA"
+    echo "Uploaded $TARBALL_NAME ($SHA) and $DEBUG_TARBALL_NAME ($DEBUG_SHA) to $TAG"
 }
 
 if [[ "$STAGE" == upload ]]; then
     TARBALL="${POST_TARBALL:-}"
+    DEBUG_TARBALL="${POST_DEBUG_TARBALL:-}"
     [[ -n "$TARBALL" && -f "$TARBALL" ]] || fail "POST_STAGE=upload needs POST_TARBALL, the archive to upload ('$TARBALL' is not a file)."
     [[ "$(basename "$TARBALL")" == "$TARBALL_NAME" ]] || fail "POST_TARBALL must be named $TARBALL_NAME, not $(basename "$TARBALL")."
+    [[ -n "$DEBUG_TARBALL" && -f "$DEBUG_TARBALL" ]] || fail "POST_STAGE=upload needs POST_DEBUG_TARBALL, the debug info of that build ('$DEBUG_TARBALL' is not a file)."
+    [[ "$(basename "$DEBUG_TARBALL")" == "$DEBUG_TARBALL_NAME" ]] || fail "POST_DEBUG_TARBALL must be named $DEBUG_TARBALL_NAME, not $(basename "$DEBUG_TARBALL")."
     SHA=$(sha256_file "$TARBALL")
-    upload_tarball
+    DEBUG_SHA=$(sha256_file "$DEBUG_TARBALL")
+    upload_tarballs
     exit 0
 fi
 
@@ -127,6 +154,7 @@ mkdir -p "$SCRATCH" "$DIST" "${HOME:-/tmp}"
 [[ -n "${POST_SWIFT_SDKS_PATH:-}" ]] && mkdir -p "$POST_SWIFT_SDKS_PATH"
 [[ -n "${POST_CACHE_PATH:-}" ]] && mkdir -p "$POST_CACHE_PATH"
 TARBALL="$DIST/$TARBALL_NAME"
+DEBUG_TARBALL="$DIST/$DEBUG_TARBALL_NAME"
 
 # The version plugin reads .version before `git describe`. Pin it to the
 # release version so the binary reports exactly that, and restore the tree after.
@@ -170,6 +198,14 @@ if [[ -z "$compiler_tag" ]]; then
     compiler_tag=$(printf '%s\n' "$swift_version_out" | sed -n 's/.*(\(swift-[^)]*\)).*/\1/p')
 fi
 [[ -n "$compiler_tag" ]] || fail "could not read this compiler's swiftCompilerTag from \`swiftc -print-target-info\`."
+
+# llvm-objcopy splits the debug info off the binary. swift.org's Linux and macOS
+# toolchains both ship it next to swiftc, and it handles either architecture.
+# GNU objcopy knows only the host's and doesn't exist on macOS. A macOS
+# toolchain isn't on PATH, so start from its runtime folder, <toolchain>/usr/lib/swift.
+runtime_path=$(swiftc -print-target-info 2>/dev/null | sed -n 's/.*"runtimeResourcePath"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
+objcopy="${runtime_path%/lib/swift}/bin/llvm-objcopy"
+[[ -x "$objcopy" ]] || fail "this toolchain has no $objcopy, which splits the debug info off the binary."
 
 # Artifact id `swift sdk list` prints for a Static Linux SDK archive URL.
 bundle_id_from_url() {
@@ -289,59 +325,78 @@ bin_dir=$("${build[@]}" --show-bin-path)
 built="$bin_dir/post"
 [[ -x "$built" ]] || fail "the build produced no $built"
 
+# About 70% of the linked file is debug info and the symbol table. Ship `post`
+# without them and keep both in post.debug. The link holds that file's name and
+# checksum, so a debugger finds it next to `post` and ignores another build's.
+stage="$SCRATCH/stage"
+rm -rf "$stage"
+mkdir -p "$stage"
+"$objcopy" --only-keep-debug "$built" "$stage/post.debug"
+"$objcopy" --strip-all --add-gnu-debuglink="$stage/post.debug" "$built" "$stage/post"
+chmod 755 "$stage/post"
+chmod 644 "$stage/post.debug"
+ln -s post "$stage/postd"
+echo "post: $(($(wc -c <"$built"))) bytes built, $(($(wc -c <"$stage/post"))) bytes stripped, $(($(wc -c <"$stage/post.debug"))) bytes in post.debug"
+
+# The checks from here on look at the stripped binary, the one that ships.
+#
 # swift:6.4.2-jammy does not ship file(1). The release workflow installs it
 # before this script. Without it, still pack the tarball: dying here would
 # throw away the static build, and the runner smoke step checks the binary.
 if command -v file >/dev/null 2>&1; then
-    file_out=$(file "$built")
+    file_out=$(file "$stage/post")
     echo "$file_out"
     [[ "$file_out" == *"ELF"* && "$file_out" == *"statically linked"* && "$file_out" == *"$file_arch"* ]] \
         || fail "expected a static $file_arch ELF, got: $file_out"
+    [[ "$file_out" == *", stripped"* ]] || fail "expected a stripped binary, got: $file_out"
+    debug_out=$(file "$stage/post.debug")
+    echo "$debug_out"
+    [[ "$debug_out" == *"with debug_info, not stripped"* ]] \
+        || fail "expected debug info and a symbol table, got: $debug_out"
 else
-    echo "file(1) is not installed, so this script is not checking that $built is a static $file_arch ELF. The release workflow installs file and checks the binary on the runner."
+    echo "file(1) is not installed, so this script is not checking that $stage/post is a static $file_arch ELF. The release workflow installs file and checks the binary on the runner."
 fi
 if command -v ldd >/dev/null 2>&1; then
-    ldd_out=$(ldd "$built" 2>&1 || true)
+    ldd_out=$(ldd "$stage/post" 2>&1 || true)
     [[ "$ldd_out" == *"not a dynamic executable"* ]] \
         || fail "expected a fully static binary, ldd says: $ldd_out"
 fi
 
 # The binary runs here when the host architecture matches (each release job
 # builds its own architecture). A cross-built binary cannot be executed.
-if "$built" --version >/dev/null 2>&1; then
-    reported=$("$built" --version)
+if "$stage/post" --version >/dev/null 2>&1; then
+    reported=$("$stage/post" --version)
     [[ "$reported" == "$VERSION" ]] || fail "the binary reports version '$reported', expected '$VERSION'"
 else
-    echo "Not executing $built here; the release workflow runs it in a container of this architecture."
+    echo "Not executing $stage/post here; the release workflow runs it in a container of this architecture."
 fi
 
-stage="$SCRATCH/stage"
-rm -rf "$stage"
-mkdir -p "$stage"
-cp "$built" "$stage/post"
-chmod 755 "$stage/post"
-ln -s post "$stage/postd"
-rm -f "$TARBALL"
+rm -f "$TARBALL" "$DEBUG_TARBALL"
 tar -C "$stage" -czf "$TARBALL" post postd
-chmod 644 "$TARBALL"
+tar -C "$stage" -czf "$DEBUG_TARBALL" post.debug
+chmod 644 "$TARBALL" "$DEBUG_TARBALL"
 listing=$(tar -tvzf "$TARBALL")
 echo "$listing"
 grep -q 'postd -> post' <<<"$listing" || grep -q 'postd -> ./post' <<<"$listing" \
     || fail "the tarball has no postd symlink to post"
 SHA=$(sha256_file "$TARBALL")
+DEBUG_SHA=$(sha256_file "$DEBUG_TARBALL")
 
 echo "$TARBALL"
 echo "sha256: $SHA"
+echo "$DEBUG_TARBALL"
+echo "sha256: $DEBUG_SHA"
 
 if [[ "$STAGE" == build ]]; then
     if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
         {
             echo "tarball=$TARBALL"
+            echo "debug_tarball=$DEBUG_TARBALL"
             echo "sha256=$SHA"
         } >>"$GITHUB_OUTPUT"
     fi
-    echo "Built $TARBALL_NAME; not uploading it (POST_STAGE=build)"
+    echo "Built $TARBALL_NAME and $DEBUG_TARBALL_NAME; not uploading them (POST_STAGE=build)"
     exit 0
 fi
 
-upload_tarball
+upload_tarballs

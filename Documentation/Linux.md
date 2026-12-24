@@ -21,6 +21,10 @@ from the GitHub release. Each archive contains `post` and a `postd` symlink to
 it. `gh attestation verify` checks that the archive was built by this
 repository's release workflow. See [Scripts/README.md](../Scripts/README.md).
 
+`post` is stripped. If it crashes, `post-<version>-linux-<arch>.debug.tar.gz` on
+the same release has the debug info that turns the addresses into functions and
+source lines; see [Debug info](../Scripts/README.md#debug-info).
+
 | | macOS | Linux |
 |---|---|---|
 | Secret store | the login Keychain | one encrypted file |
