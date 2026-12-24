@@ -185,8 +185,16 @@ public actor PostServer {
     internal let credentialStore: CredentialStore
     /// `~/.post.json`, reread when a login changes and on reload.
     internal let configurationFile: URL
-    /// Who may call the management tools over the Unix socket.
+    /// Who may call the management tools: over the Unix socket, or an admin key over HTTPS.
     internal let managementAccess: ManagementAccessPolicy
+    /// The admin keys of remote admin (#82), in the same secret store; only hashes are kept.
+    internal let adminKeyStore: AdminKeyStore
+    /// The admin keys by the SHA-256 of the key, loaded with the API keys.
+    internal var adminKeysByHash: [String: AdminKeyStore.AdminKeyRecord] = [:]
+    /// Failed admin key attempts per client address.
+    internal var adminAuthenticationLimiter = AdminAuthenticationLimiter()
+    /// The keys an HTTP port that serves remote admin admits (see `authorizeHTTPRequest`).
+    internal nonisolated let httpKeyGate = HTTPKeyGate()
     private var scopedServerIDsByToken: [String: Set<String>] = [:]
     private var scopesByToken: [String: Set<String>] = [:]
     private var apiKeyScopesPrimed = false
@@ -195,6 +203,9 @@ public actor PostServer {
     /// diagnostics (nil until one called, and for callers over any other transport).
     internal private(set) var lastSocketCaller: PeerCredentials?
     internal let logger = Logger(label: "com.cocoanetics.Post.PostServer")
+    /// Every management call, admitted or refused: who, what and from where, never a secret.
+    /// At `.notice` and above, which the unified log on macOS keeps on disk.
+    internal let auditLogger = Logger(label: "com.cocoanetics.Post.Audit")
 
     internal var idleWatchTasks: [String: Task<Void, Never>] = [:]
     private static let idleDiagnosticLogger = Logger(label: "com.cocoanetics.Post.IDLE.Diagnostics")
@@ -216,7 +227,8 @@ public actor PostServer {
     ///   - secretStore: Where API keys and logins live; the platform's store by default
     ///     (tests pass `InMemorySecretStore`).
     ///   - configurationFile: The configuration file, reread after a login changes.
-    ///   - managementAccess: Who may manage API keys and credentials over the socket.
+    ///   - managementAccess: Who may manage API keys and credentials: over the socket, and
+    ///     with remote admin an admin key over HTTPS.
     public init(
         configuration: PostConfiguration,
         secretStore: any SecretStore = SecretStores.default,
@@ -226,6 +238,7 @@ public actor PostServer {
         let credentialStore = CredentialStore(store: secretStore)
         self.connectionManager = IMAPConnectionManager(configuration: configuration, credentialStore: credentialStore)
         self.apiKeyStore = APIKeyStore(store: secretStore)
+        self.adminKeyStore = AdminKeyStore(store: secretStore)
         self.credentialStore = credentialStore
         self.configurationFile = configurationFile
         self.managementAccess = managementAccess
@@ -245,12 +258,13 @@ public actor PostServer {
             from: fileURL, credentialStore: CredentialStore(store: secretStore), allowingNoServers: true)
     }
 
-    /// Preloads all API key scopes from the secret store into memory.
+    /// Preloads all API key scopes, and the admin keys, from the secret store into memory.
     /// This is useful at daemon startup to trigger a single keychain authorization prompt,
     /// and to refuse to start when the secret store cannot be read.
-    /// - Returns: Number of API keys loaded
+    /// - Returns: Number of API keys loaded (admin keys are not API keys)
     public func primeAPIKeyScopes() throws -> Int {
         let records = try apiKeyStore.listKeys()
+        let adminKeys = try adminKeyStore.list()
         var serverMapping: [String: Set<String>] = [:]
         var scopeMapping: [String: Set<String>] = [:]
         serverMapping.reserveCapacity(records.count)
@@ -263,9 +277,21 @@ public actor PostServer {
 
         scopedServerIDsByToken = serverMapping
         scopesByToken = scopeMapping
+        adminKeysByHash = Dictionary(adminKeys.map { ($0.keySHA256, $0) }, uniquingKeysWith: { first, _ in first })
+        httpKeyGate.update(apiKeyTokens: Set(serverMapping.keys), adminKeyHashes: Set(adminKeysByHash.keys))
         apiKeyScopesPrimed = true
         apiKeyRequiredForMCP = !records.isEmpty
         return records.count
+    }
+
+    /// The authorization handler of the HTTP transport while it serves remote admin (#82):
+    /// a request without a valid API key or admin key is refused before any tool runs, even
+    /// while no API key exists, when the other transports need none.
+    public nonisolated func authorizeHTTPRequest(token: String?) -> HTTPSSETransport.AuthorizationResult {
+        guard let token = token?.trimmingCharacters(in: .whitespacesAndNewlines), !token.isEmpty else {
+            return .unauthorized("An API key or admin key is required.")
+        }
+        return httpKeyGate.admits(token) ? .authorized : .unauthorized("Invalid API key or admin key.")
     }
 
     /// Starts configured IMAP IDLE watches (dedicated connections via SwiftMail) for servers
@@ -333,59 +359,94 @@ public actor PostServer {
         return pool
     }
 
-    // MARK: - Management (API keys and credentials)
+    // MARK: - Management (API keys, admin keys and credentials)
     //
-    // Accepted only over the daemon's Unix socket, from the daemon's own user, root or the
-    // configured adminGroup (see ManagementAccessPolicy); never over TCP or HTTP, whatever
-    // API key is sent. The implementations are in PostServer+Management.swift.
+    // Accepted over the daemon's Unix socket from the daemon's own user, root or the
+    // configured adminGroup, and with remoteAdmin from an admin key over HTTPS through a
+    // trusted proxy (see ManagementAccessPolicy); never over TCP, whatever API key is sent.
+    // Each tool makes the one check, authorizeManagement, which also writes the audit log.
+    // The implementations are in PostServer+Management.swift.
 
     /// Creates a scoped API key and returns it; the token is shown only here. The key works on the
-    /// very next request. Management tool: only for local callers over the daemon's Unix socket.
+    /// very next request. Management tool: over the daemon's Unix socket, or for an admin key over HTTPS.
     /// - Parameter servers: Server IDs the key may use
     /// - Parameter scopes: What the key may do: imap, smtp (default: imap)
     @MCPTool
     public func createAPIKey(servers: [String], scopes: [String]? = nil) async throws -> APIKeyInfo {
-        try await assertManagementAllowed()
+        try await authorizeManagement(ManagementAction(
+            "createAPIKey", "servers \(Self.auditList(servers)), scopes \(Self.auditList(scopes ?? ["imap"]))"))
         return try createAPIKeyNow(servers: servers, scopes: scopes)
     }
 
-    /// Lists the scoped API keys, newest first. Management tool: only for local callers over the
-    /// daemon's Unix socket.
+    /// Lists the scoped API keys, newest first, each with its ID. The tokens are included over the
+    /// daemon's Unix socket, never for a remote admin. Management tool: over the daemon's Unix
+    /// socket, or for an admin key over HTTPS.
     @MCPTool
     public func listAPIKeys() async throws -> [APIKeyInfo] {
-        try await assertManagementAllowed()
-        return try apiKeyStore.listKeys().map(APIKeyInfo.init)
+        let grant = try await authorizeManagement(ManagementAction("listAPIKeys"))
+        return try listAPIKeysNow(grant: grant)
     }
 
-    /// Deletes a scoped API key; it is refused from the very next request on. Management tool: only
-    /// for local callers over the daemon's Unix socket.
+    /// Deletes a scoped API key, given by its token or its ID; it is refused from the very next
+    /// request on. Management tool: over the daemon's Unix socket, or for an admin key over HTTPS.
     /// - Parameter token: The API key (UUID)
+    /// - Parameter id: The key's ID (key-…), as listAPIKeys reports it
     @MCPTool
-    public func deleteAPIKey(token: String) async throws -> String {
-        try await assertManagementAllowed()
-        return try deleteAPIKeyNow(token: token)
+    public func deleteAPIKey(token: String? = nil, id: String? = nil) async throws -> String {
+        let named = token.map { APIKeyStore.keyID(forToken: $0) } ?? id ?? "-"
+        try await authorizeManagement(ManagementAction("deleteAPIKey", "key \(Self.auditValue(named))"))
+        return try deleteAPIKeyNow(token: token, id: id)
+    }
+
+    /// Creates an admin key, the credential for managing API keys and credentials over HTTPS with
+    /// remoteAdmin, and returns it; the key is shown only here, the daemon keeps its hash. Management
+    /// tool: only over the daemon's Unix socket.
+    /// - Parameter label: What the key is for, e.g. the machine it is used from
+    @MCPTool
+    public func createAdminKey(label: String? = nil) async throws -> NewAdminKey {
+        try await authorizeManagement(ManagementAction("createAdminKey", "label \(Self.auditValue(label))", socketOnly: true))
+        return try createAdminKeyNow(label: label)
+    }
+
+    /// Lists the admin keys, newest first, without the keys themselves. Management tool: only over the
+    /// daemon's Unix socket.
+    @MCPTool
+    public func listAdminKeys() async throws -> [AdminKeyInfo] {
+        try await authorizeManagement(ManagementAction("listAdminKeys", socketOnly: true))
+        return try adminKeyStore.list().map(AdminKeyInfo.init)
+    }
+
+    /// Deletes an admin key; it is refused from the very next request on. Management tool: only over
+    /// the daemon's Unix socket.
+    /// - Parameter id: The key's ID (admin-…)
+    @MCPTool
+    public func deleteAdminKey(id: String) async throws -> String {
+        try await authorizeManagement(ManagementAction("deleteAdminKey", "key \(Self.auditValue(id))", socketOnly: true))
+        return try deleteAdminKeyNow(id: id)
     }
 
     /// What is already known for a server's IMAP or SMTP login (host, port, username, security, and
     /// whether ~/.post.json has a password), so a client asks only for the rest. Returns no secret.
-    /// Management tool: only for local callers over the daemon's Unix socket.
+    /// Management tool: over the daemon's Unix socket, or for an admin key over HTTPS.
     /// - Parameter server: Server ID
     /// - Parameter credentialProtocol: Which login: imap or smtp
     @MCPTool
     public func credentialDefaults(server: String, credentialProtocol: CredentialProtocol = .imap) async throws -> CredentialDefaults {
-        try await assertManagementAllowed()
+        try await authorizeManagement(ManagementAction(
+            "credentialDefaults", "server \(Self.auditValue(server)), \(credentialProtocol.rawValue)"))
         return try credentialDefaultsNow(server: server, credentialProtocol: credentialProtocol)
     }
 
     /// Stores a server's IMAP or SMTP password login in the daemon's secret store, replacing the
     /// previous one; the next connection uses it. Missing values come from ~/.post.json and, for
-    /// SMTP, the stored IMAP login. Management tool: only for local callers over the daemon's Unix socket.
+    /// SMTP, the stored IMAP login; a remote admin always gives the password. Management tool: over
+    /// the daemon's Unix socket, or for an admin key over HTTPS.
     /// - Parameter server: Server ID
     /// - Parameter credentialProtocol: Which login: imap or smtp
     /// - Parameter host: IMAP or SMTP host
     /// - Parameter port: Port (default 993 for imap, 465 for smtp)
     /// - Parameter username: Login name
-    /// - Parameter password: Password; may be omitted when ~/.post.json has one
+    /// - Parameter password: Password; over the socket it may be omitted when ~/.post.json has one
     /// - Parameter security: tls or starttls (default: from the port)
     @MCPTool
     public func setCredential(
@@ -397,15 +458,18 @@ public actor PostServer {
         password: String? = nil,
         security: String? = nil
     ) async throws -> CredentialInfo {
-        try await assertManagementAllowed()
+        let grant = try await authorizeManagement(ManagementAction(
+            "setCredential",
+            "server \(Self.auditValue(server)), \(credentialProtocol.rawValue), host \(Self.auditValue(host)), "
+                + "username \(Self.auditValue(username))"))
         return try await setCredentialNow(
             server: server, credentialProtocol: credentialProtocol, host: host, port: port,
-            username: username, password: password, security: security)
+            username: username, password: password, security: security, grant: grant)
     }
 
     /// Stores an OAuth 2.0 (XOAUTH2) authorization as a server's IMAP login, replacing the previous
     /// login; the next connection uses it. The client runs the browser flow and sends only the
-    /// result. Management tool: only for local callers over the daemon's Unix socket.
+    /// result. Management tool: over the daemon's Unix socket, or for an admin key over HTTPS.
     /// - Parameter server: Server ID
     /// - Parameter host: IMAP host
     /// - Parameter port: IMAP port
@@ -433,7 +497,9 @@ public actor PostServer {
         smtpHost: String? = nil,
         smtpPort: Int? = nil
     ) async throws -> CredentialInfo {
-        try await assertManagementAllowed()
+        try await authorizeManagement(ManagementAction(
+            "storeOAuthCredential",
+            "server \(Self.auditValue(server)), host \(Self.auditValue(host)), email \(Self.auditValue(email))"))
         let credentials = OAuthCredentials(
             email: email, clientID: clientID, clientSecret: clientSecret, accessToken: accessToken,
             refreshToken: refreshToken, expiresAt: expiresAt, tokenEndpoint: tokenEndpoint,
@@ -442,22 +508,23 @@ public actor PostServer {
     }
 
     /// Deletes a server's stored IMAP or SMTP login; open connections of the server are closed.
-    /// Management tool: only for local callers over the daemon's Unix socket.
+    /// Management tool: over the daemon's Unix socket, or for an admin key over HTTPS.
     /// - Parameter server: Server ID
     /// - Parameter credentialProtocol: Which login: imap or smtp
     @MCPTool
     public func deleteCredential(server: String, credentialProtocol: CredentialProtocol = .imap) async throws -> String {
-        try await assertManagementAllowed()
+        try await authorizeManagement(ManagementAction(
+            "deleteCredential", "server \(Self.auditValue(server)), \(credentialProtocol.rawValue)"))
         return try await deleteCredentialNow(server: server, credentialProtocol: credentialProtocol)
     }
 
     /// Lists the IMAP and SMTP logins without passwords or tokens: those in the secret store, and
     /// those with a plain-text password still in ~/.post.json (marked fromConfigFile). Management
-    /// tool: only for local callers over the daemon's Unix socket.
+    /// tool: over the daemon's Unix socket, or for an admin key over HTTPS.
     /// - Parameter credentialProtocol: Only this kind: imap or smtp (default: both)
     @MCPTool
     public func listCredentials(credentialProtocol: CredentialProtocol? = nil) async throws -> [CredentialInfo] {
-        try await assertManagementAllowed()
+        try await authorizeManagement(ManagementAction("listCredentials", credentialProtocol?.rawValue ?? ""))
         return try listCredentialsNow(credentialProtocol: credentialProtocol)
     }
 
@@ -465,12 +532,13 @@ public actor PostServer {
     /// login is stored and read back; only then are the `password` fields removed from the file,
     /// whose previous contents go to ~/.post.json.bak. A server whose stored login has a different
     /// host or username is reported as a conflict and left untouched. Returns a report per server,
-    /// without passwords. Management tool: only for local callers over the daemon's Unix socket.
+    /// without passwords. Management tool: only over the daemon's Unix socket.
     /// - Parameter server: Only this server ID (default: every server with a password in the file)
     /// - Parameter keepConfig: Copy into the store but leave ~/.post.json unchanged, for a file shared between machines
     @MCPTool
     public func importCredentials(server: String? = nil, keepConfig: Bool = false) async throws -> CredentialImportReport {
-        try await assertManagementAllowed()
+        try await authorizeManagement(ManagementAction(
+            "importCredentials", "server \(Self.auditValue(server)), keepConfig \(keepConfig)", socketOnly: true))
         return try await importCredentialsNow(server: server, keepConfig: keepConfig)
     }
 

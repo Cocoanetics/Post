@@ -96,6 +96,7 @@ extension PostDaemon {
             // the daemon (`post credential set`), which only the daemon may do (#71).
             let configuration = try PostServer.loadDaemonConfiguration()
             let adminGroupID = try configuration.adminGroup.map(ManagementAccessPolicy.resolveGroup)
+            let trustedProxies = try ManagementAccessPolicy.resolveTrustedProxies(configuration.trustedProxies)
 
             #if canImport(OSLog)
             LoggingSystem.bootstrap { label in
@@ -116,12 +117,17 @@ extension PostDaemon {
 
             let server = PostServer(
                 configuration: configuration,
-                managementAccess: ManagementAccessPolicy(adminGroupID: adminGroupID))
+                managementAccess: ManagementAccessPolicy(
+                    adminGroupID: adminGroupID, remoteAdmin: configuration.remoteAdmin,
+                    trustedProxies: trustedProxies))
 
             // Plain-text passwords in ~/.post.json keep working, but only an explicit
             // `post credential import` moves them into the secret store (#73).
             if let warning = configuration.passwordsInFileWarning(store: server.secretStoreDisplayName) {
                 daemonLogger.warning("\(warning)")
+            }
+            if configuration.remoteAdmin {
+                Self.logRemoteAdmin(configuration: configuration, trustedProxies: trustedProxies, logger: daemonLogger)
             }
             var transports: [any Transport] = []
 
@@ -156,7 +162,8 @@ extension PostDaemon {
                 mode: adminGroupID == nil ? 0o600 : 0o660, groupID: adminGroupID)
 
             // Other MCP clients: TCP with a Bonjour advertisement where Network.framework
-            // exists, and HTTP+SSE when `httpPort` is set. Both require an API key once one exists.
+            // exists, and HTTP+SSE when `httpPort` is set. Both require an API key once one
+            // exists; with `remoteAdmin`, HTTP always requires one.
             #if canImport(Network)
             let tcpTransport: TCPBonjourTransport? = TCPBonjourTransport(server: server, instanceName: PostServer.Client.serverName)
             #else
@@ -170,6 +177,11 @@ extension PostDaemon {
 
                 if let httpPort = configuration.httpPort {
                     let httpTransport = HTTPSSETransport(server: server, port: httpPort)
+                    if configuration.remoteAdmin {
+                        // Remote admin puts this port within reach of other machines: no request
+                        // without a valid key gets to a tool, even while no API key exists (#82).
+                        httpTransport.authorizationHandler = { token in server.authorizeHTTPRequest(token: token) }
+                    }
                     try await httpTransport.start()
                     transports.append(httpTransport)
                     daemonLogger.info("MCP HTTP+SSE transport listening on http://\(ProcessInfo.processInfo.hostName):\(httpTransport.port)/sse")
@@ -231,7 +243,28 @@ extension PostDaemon {
             FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(daemonLogRelativePath)
         }
 
-    
+        /// What `remoteAdmin` does with these settings, and what keeps it from working.
+        private static func logRemoteAdmin(configuration: PostConfiguration, trustedProxies: [IPAddressRange], logger: Logger) {
+            let proxies = trustedProxies.map(\.description).joined(separator: ", ")
+            logger.notice("""
+                Remote admin is on: every HTTP request needs an API key or admin key, and an admin key may \
+                manage API keys and credentials over HTTPS through a trusted proxy (\(proxies.isEmpty ? "none" : proxies)).
+                """)
+            if configuration.httpPort == nil {
+                logger.warning("\"remoteAdmin\" is set, but without \"httpPort\" there is no HTTP port to manage the daemon over.")
+            }
+            if trustedProxies.isEmpty {
+                logger.warning("""
+                    "remoteAdmin" is set, but "trustedProxies" is empty: management over HTTP needs a TLS-terminating \
+                    proxy listed there and stays refused.
+                    """)
+            }
+            logger.warning("""
+                This version of the daemon cannot see an HTTP request's peer address or X-Forwarded-Proto yet \
+                (Cocoanetics/SwiftMCP#381), so it cannot tell HTTPS through a trusted proxy from plain HTTP and \
+                refuses management over HTTP.
+                """)
+        }
     }
 
     struct Run: AsyncParsableCommand {

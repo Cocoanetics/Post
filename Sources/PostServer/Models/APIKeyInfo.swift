@@ -4,8 +4,11 @@ import SwiftMCP
 /// A scoped API key as the management tools report it.
 @Schema
 public struct APIKeyInfo: Codable, Sendable, Equatable {
-    /// The key itself (a UUID), sent by clients as their access token.
-    public let token: String
+    /// The key's ID, `key-` and 12 hex digits: not secret, it names the key to delete it.
+    public let id: String
+    /// The key itself (a UUID), sent by clients as their access token. Given when the key is
+    /// created and in listings over the daemon's socket, never in a listing for a remote admin.
+    public let token: String?
     /// The server IDs the key may use.
     public let servers: [String]
     /// What the key may do: imap, smtp.
@@ -13,16 +16,18 @@ public struct APIKeyInfo: Codable, Sendable, Equatable {
     /// When the key was created, ISO 8601.
     public let createdAt: String
 
-    public init(token: String, servers: [String], scopes: [String], createdAt: String) {
+    public init(id: String, token: String?, servers: [String], scopes: [String], createdAt: String) {
+        self.id = id
         self.token = token
         self.servers = servers
         self.scopes = scopes
         self.createdAt = createdAt
     }
 
-    init(_ record: APIKeyStore.APIKeyRecord) {
+    init(_ record: APIKeyStore.APIKeyRecord, includingToken: Bool = true) {
         self.init(
-            token: record.token,
+            id: APIKeyStore.keyID(forToken: record.token),
+            token: includingToken ? record.token : nil,
             servers: record.allowedServerIDs,
             scopes: record.effectiveScopes.sorted(),
             createdAt: ISO8601DateFormatter().string(from: record.createdAt))

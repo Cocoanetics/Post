@@ -38,6 +38,7 @@ public final class APIKeyStore: Sendable {
     public enum APIKeyStoreError: Error, LocalizedError {
         case invalidToken
         case notFound(String)
+        case idNotFound(String)
 
         public var errorDescription: String? {
             switch self {
@@ -45,8 +46,18 @@ public final class APIKeyStore: Sendable {
                 return "Token must be a valid UUID."
             case .notFound(let token):
                 return "No API key found for token '\(token)'."
+            case .idNotFound(let id):
+                return "No API key with ID '\(id)'."
             }
         }
+    }
+
+    /// The key's ID: `key-` and the first 12 hex digits of the token's SHA-256. It names a
+    /// key in listings and logs without giving the token away, and keys stored before IDs
+    /// existed have one too.
+    public static func keyID(forToken token: String) -> String {
+        let normalized = token.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return "key-" + String(KeyDigest.sha256Hex(normalized).prefix(12))
     }
 
     public func createKey(allowedServerIDs: [String], scopes: [String]? = nil) throws -> APIKeyRecord {
@@ -64,9 +75,11 @@ public final class APIKeyStore: Sendable {
         try loadRecord(forToken: Self.normalizedToken(token))?.allowedServerIDs
     }
 
-    /// All keys, newest first. A record that cannot be read is skipped.
+    /// All keys, newest first. A record that cannot be read is skipped, and admin keys,
+    /// which share the namespace (see `AdminKeyStore`), are not API keys.
     public func listKeys() throws -> [APIKeyRecord] {
         try store.list(.apiKey)
+            .filter { !AdminKeyStore.isAdminAccount($0.account) }
             .compactMap { try? loadRecord(forToken: $0.account) }
             .sorted { $0.createdAt > $1.createdAt }
     }
@@ -76,6 +89,15 @@ public final class APIKeyStore: Sendable {
         guard try store.delete(.apiKey, account: normalizedToken) else {
             throw APIKeyStoreError.notFound(normalizedToken)
         }
+    }
+
+    /// Deletes the key whose `keyID(forToken:)` is `id`.
+    public func delete(id: String) throws {
+        let id = id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard let record = try listKeys().first(where: { Self.keyID(forToken: $0.token) == id }) else {
+            throw APIKeyStoreError.idNotFound(id)
+        }
+        try delete(token: record.token)
     }
 
     // MARK: - Encoding
