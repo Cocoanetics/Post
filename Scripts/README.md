@@ -8,8 +8,8 @@ MissionControl's release recipe for Post runs these after it has tagged
 | Script | What it does |
 | --- | --- |
 | `release-binaries.sh` | Builds the universal (arm64 + x86_64) `post` binary, signs it with the Developer ID Application certificate, zips it as `post-<version>-macos.zip` and uploads that to the release. A local run also adds its sha256 to the release notes. Needs Swift 6.4, the certificate and a signed-in `gh`. The [Release binaries workflow](#signing-in-github-actions) runs it with `POST_SKIP_NOTES=1` when the release is published; on the release Mac it is the fallback. macOS only. |
-| `release-linux.sh` | Builds one fully static Linux `post` (`x86_64` or `aarch64`, musl via the Static Linux SDK), packs `post` and a `postd` symlink into `post-<version>-linux-<arch>.tar.gz`, and uploads that. A local run also adds its sha256 to the release notes. Needs a swift.org Swift 6.4 toolchain (not Xcode's) and a signed-in `gh`. The workflow runs it with `POST_SKIP_NOTES=1`; there is no release-Mac fallback. |
-| `release-notes.sh` | Downloads the macOS zip and both Linux tarballs that are already on the release and writes every SHA-256 line into the release notes in one edit. The workflow runs this after the archive jobs, so they never edit the notes at the same time. |
+| `release-linux.sh` | Builds one fully static Linux `post` (`x86_64` or `aarch64`, musl via the Static Linux SDK), packs the stripped `post` and a `postd` symlink into `post-<version>-linux-<arch>.tar.gz` and its [debug info](#debug-info) into `post-<version>-linux-<arch>.debug.tar.gz`, and uploads both. A local run also adds their sha256 to the release notes. Needs a swift.org Swift 6.4 toolchain (not Xcode's) and a signed-in `gh`. The workflow runs it with `POST_SKIP_NOTES=1`; there is no release-Mac fallback. |
+| `release-notes.sh` | Downloads the macOS zip, both Linux tarballs and their debug tarballs, as far as they are on the release, and writes every SHA-256 line into the release notes in one edit. The workflow runs this after the archive jobs, so they never edit the notes at the same time. |
 | `release-homebrew.sh` | Waits for the macOS zip and both Linux tarballs on the release (up to 45 minutes), then writes `Formula/post.rb` in Cocoanetics/homebrew-tap from [`homebrew/post.rb.template`](homebrew/post.rb.template), with `on_macos` and `on_linux` blocks pointed at those archives and their sha256. Needs a signed-in `gh`. |
 | `release-clawhub.sh` | Publishes `Skills/post` to ClawHub as `post` at Post's version, with the release notes as changelog. Needs a signed-in `clawhub`. |
 
@@ -74,7 +74,8 @@ POST_LINUX_ARCH=aarch64 Scripts/release-linux.sh 1.12.0
 The Swift SDK ids are `x86_64-swift-linux-musl` and `aarch64-swift-linux-musl`.
 The binary is a static musl ELF: it does not need a Swift runtime or a
 particular glibc, so it runs on Ubuntu 24.04 and Debian 12 as well as older
-distributions. Each tarball contains `post` and a `postd` symlink to it.
+distributions. Each tarball contains `post`, stripped, and a `postd` symlink
+to it.
 
 This needs a swift.org Swift 6.4 toolchain. The toolchain that comes with
 Xcode cannot use the Static Linux SDK; the script stops if it sees one. When
@@ -85,7 +86,8 @@ older compiler already in the SDK directory does not count, and the
 build is pointed at only the bundle that matches `swiftCompilerTag`, so
 pkg-config and `swift build --swift-sdk` use the same sysroot.
 `POST_STAGE=build` stops before the upload, the same way the macOS script
-does, so a caller can attest the tarball in between.
+does, so a caller can attest the tarballs in between.
+`POST_STAGE=upload` then takes them as `POST_TARBALL` and `POST_DEBUG_TARBALL`.
 
 `swift-dotenv` 2.1.0, used only by SwiftMail's demo CLIs, imports Glibc
 unconditionally and does not compile for musl. The release build is
@@ -102,7 +104,35 @@ upload, one later job that writes every sha256 line in a single notes edit,
 and a formula with `on_macos` / `on_linux` / `on_arm` / `on_intel` — is what SwiftText,
 SwiftElevenLabs and SwiftTimeline can copy when they ship Linux builds
 through the tap. The asset names are `<tool>-<version>-linux-x86_64.tar.gz`
-and `<tool>-<version>-linux-aarch64.tar.gz`.
+and `<tool>-<version>-linux-aarch64.tar.gz`, with `.debug.tar.gz` in place of
+`.tar.gz` for the debug info.
+
+### Debug info
+
+About 70% of what the linker writes is debug info and the symbol table: on
+v1.12.1, `post` shrinks from 289 MB to 89 MB (x86_64) and 84 MB (aarch64)
+without them, and the download from 97 MB to 36 MB and from 95 MB to 34 MB.
+The script therefore uses the toolchain's `llvm-objcopy` to move both into
+`post.debug`, which goes on the release as
+`post-<version>-linux-<arch>.debug.tar.gz` (about 63 MB). Releases up to 1.12.1
+have no debug tarball; their `post` still contains everything.
+
+To read a crash, unpack the debug tarball of the same version and architecture
+next to `post`. `post` names the file and its checksum in `.gnu_debuglink`, so
+a debugger loads it by itself and ignores one from another build:
+
+```bash
+tar -xzf post-<version>-linux-x86_64.tar.gz
+tar -xzf post-<version>-linux-x86_64.debug.tar.gz
+lldb post --core core                          # a core dump
+llvm-symbolizer --obj=post.debug 0x1a54068     # one address from a backtrace
+```
+
+The debug tarball is uploaded before the tarball. A release that has the
+tarball counts as done and is not built again, and a rebuild would be a
+different binary, so debug info that went missing could not be made up for. A
+run that stops between the two uploads leaves only the debug tarball; the next
+run builds again and replaces it.
 
 ## Signing
 
@@ -164,18 +194,19 @@ attestations (`contents`, `id-token`, `attestations`) and nothing else.
 Each Linux job builds inside `swift:6.4.2-jammy` (the image CI already uses)
 with the Static Linux SDK, on `ubuntu-24.04` for x86_64 and `ubuntu-24.04-arm`
 for aarch64. That image does not include `file`, so the job installs it
-before the build and checks that it reports a static ELF. The runner checks
-the binary again, runs `post --version` in plain `ubuntu:24.04` and `debian:12`
-containers, attests the tarball, then uploads it and does not edit the release
-notes. An archive already on the release is not rebuilt and not attested,
-same as the zip.
+before the build and checks that it reports a static, stripped ELF. The runner
+checks the binary again, runs `post --version` in plain `ubuntu:24.04` and
+`debian:12` containers, attests the tarball and the debug tarball, then uploads
+both and does not edit the release notes. An archive already on the release is
+not rebuilt and not attested, same as the zip.
 
 After those jobs finish, `release-notes.sh` downloads each archive that was
 uploaded and writes every SHA-256 line in one edit. A checksum another job
 already verified can still be removed by a later write of a stale body, so
 the archive jobs do not edit the notes themselves. When the macOS job
 succeeded, the zip has to be on the release; when both Linux jobs succeeded,
-both tarballs do. An archive whose job failed is left out.
+both tarballs and both debug tarballs do. An archive whose job failed is left
+out.
 
 None of the jobs write to the Homebrew tap: `release-homebrew.sh` still does
 that from the release Mac, after waiting for the zip and both tarballs.
@@ -270,6 +301,8 @@ tar -tzf post-1.12.0-linux-x86_64.tar.gz   # post, and postd -> post
 A zip built on the release Mac has no attestation, so `gh attestation verify`
 fails for it while the `codesign` checks pass. A Linux tarball built by the
 workflow does attest; `file post` should say it is a statically linked ELF.
+`gh attestation verify` checks the `.debug.tar.gz` of a release after 1.12.1
+the same way.
 
 ### The runner queue, and the local fallback
 

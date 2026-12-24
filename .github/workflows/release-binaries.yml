@@ -8,9 +8,10 @@
 # writes every archive's SHA-256 into the release notes in one edit.
 #
 # Linux: fully static musl binaries for x86_64 and aarch64, uploaded as
-# post-<version>-linux-<arch>.tar.gz. Those jobs do not use the `release`
-# environment, so they never see the signing secrets and do not wait for
-# approval. See Scripts/README.md.
+# post-<version>-linux-<arch>.tar.gz. They are stripped; their debug info goes
+# up as post-<version>-linux-<arch>.debug.tar.gz. Those jobs do not use the
+# `release` environment, so they never see the signing secrets and do not wait
+# for approval. See Scripts/README.md.
 
 name: Release binaries
 
@@ -239,7 +240,8 @@ jobs:
           persist-credentials: false
 
       # Same rule as the macOS job: an archive already on the release (a re-run,
-      # or a local release-linux.sh) is not rebuilt and not attested.
+      # or a local release-linux.sh) is not rebuilt and not attested. The debug
+      # tarball needs no check of its own: it is uploaded before this one.
       - name: Stop if the release already has this tarball
         id: present
         env:
@@ -257,13 +259,14 @@ jobs:
       # The official image is the swift.org 6.4.2 toolchain (Xcode's cannot use
       # the Static Linux SDK). It does not include file(1), which the script
       # uses to reject a non-static ELF, so install it before the build. The
-      # tarball is written onto the runner temp mount so the host can attest
-      # and upload it; the container has no `gh`.
+      # tarballs are written onto the runner temp mount so the host can attest
+      # and upload them; the container has no `gh`.
       - name: Build static binary
         id: build
         if: steps.present.outputs.present != 'true'
         run: |
           tarball="$RUNNER_TEMP/post-${RELEASE_VERSION}-linux-${POST_LINUX_ARCH}.tar.gz"
+          debug_tarball="$RUNNER_TEMP/post-${RELEASE_VERSION}-linux-${POST_LINUX_ARCH}.debug.tar.gz"
           docker run --rm --entrypoint bash \
             -v "$GITHUB_WORKSPACE:/src" \
             -v "$RUNNER_TEMP:/runner-temp" \
@@ -282,9 +285,13 @@ jobs:
             swift:6.4.2-jammy \
             -c 'set -euo pipefail; if ! command -v file >/dev/null 2>&1; then export DEBIAN_FRONTEND=noninteractive; apt-get update -qq; apt-get install -y -qq file; fi; exec bash Scripts/release-linux.sh "$1"' _ "$RELEASE_VERSION"
           [[ -f "$tarball" ]]
+          [[ -f "$debug_tarball" ]]
           sha=$(sha256sum "$tarball" | awk '{print $1}')
-          echo "tarball=$tarball" >>"$GITHUB_OUTPUT"
-          echo "sha256=$sha" >>"$GITHUB_OUTPUT"
+          {
+            echo "tarball=$tarball"
+            echo "debug_tarball=$debug_tarball"
+            echo "sha256=$sha"
+          } >>"$GITHUB_OUTPUT"
 
       # A static musl binary has no Swift runtime and no glibc requirement, so a
       # plain distro image can run it. Each job builds its own architecture, so
@@ -296,8 +303,12 @@ jobs:
           rm -rf "$work"
           mkdir -p "$work"
           tar -xzf "${{ steps.build.outputs.tarball }}" -C "$work"
+          tar -xzf "${{ steps.build.outputs.debug_tarball }}" -C "$work"
           file "$work/post" | tee "$RUNNER_TEMP/post.file"
           grep -q 'statically linked' "$RUNNER_TEMP/post.file"
+          grep -q ', stripped' "$RUNNER_TEMP/post.file"
+          file "$work/post.debug" | tee "$RUNNER_TEMP/post.debug.file"
+          grep -q 'with debug_info, not stripped' "$RUNNER_TEMP/post.debug.file"
           [[ -L "$work/postd" && "$(readlink "$work/postd")" == post ]]
           for image in ubuntu:24.04 debian:12; do
             got=$(docker run --rm -v "$work/post:/post:ro" "$image" /post --version | tr -d '\r')
@@ -312,7 +323,9 @@ jobs:
         if: steps.build.outputs.tarball != ''
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: ${{ steps.build.outputs.tarball }}
+          subject-path: |
+            ${{ steps.build.outputs.tarball }}
+            ${{ steps.build.outputs.debug_tarball }}
 
       - name: Upload
         if: steps.build.outputs.tarball != ''
@@ -321,6 +334,7 @@ jobs:
           POST_STAGE: upload
           POST_SKIP_NOTES: "1"
           POST_TARBALL: ${{ steps.build.outputs.tarball }}
+          POST_DEBUG_TARBALL: ${{ steps.build.outputs.debug_tarball }}
         run: Scripts/release-linux.sh "$RELEASE_VERSION"
 
   # One writer for the release notes. The archive jobs upload only; they do

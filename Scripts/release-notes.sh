@@ -14,7 +14,9 @@ REPO="Cocoanetics/Post"
 MACOS_NAME="post-$VERSION-macos.zip"
 LINUX_INTEL_NAME="post-$VERSION-linux-x86_64.tar.gz"
 LINUX_ARM_NAME="post-$VERSION-linux-aarch64.tar.gz"
-NAMES=("$MACOS_NAME" "$LINUX_INTEL_NAME" "$LINUX_ARM_NAME")
+LINUX_INTEL_DEBUG_NAME="post-$VERSION-linux-x86_64.debug.tar.gz"
+LINUX_ARM_DEBUG_NAME="post-$VERSION-linux-aarch64.debug.tar.gz"
+NAMES=("$MACOS_NAME" "$LINUX_INTEL_NAME" "$LINUX_ARM_NAME" "$LINUX_INTEL_DEBUG_NAME" "$LINUX_ARM_DEBUG_NAME")
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -25,7 +27,8 @@ uploaded=$(gh release view "$TAG" -R "$REPO" --json assets \
 required() { # asset name
     case "$1" in
         "$MACOS_NAME") [[ "${POST_REQUIRE_MACOS:-0}" == 1 ]] ;;
-        "$LINUX_INTEL_NAME" | "$LINUX_ARM_NAME") [[ "${POST_REQUIRE_LINUX:-0}" == 1 ]] ;;
+        "$LINUX_INTEL_NAME" | "$LINUX_ARM_NAME" | "$LINUX_INTEL_DEBUG_NAME" | "$LINUX_ARM_DEBUG_NAME")
+            [[ "${POST_REQUIRE_LINUX:-0}" == 1 ]] ;;
         *) return 1 ;;
     esac
 }

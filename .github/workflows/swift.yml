@@ -100,8 +100,12 @@ jobs:
           work="$RUNNER_TEMP/smoke"
           mkdir -p "$work"
           tar -xzf "$RUNNER_TEMP/post-${RELEASE_VERSION}-linux-${POST_LINUX_ARCH}.tar.gz" -C "$work"
+          tar -xzf "$RUNNER_TEMP/post-${RELEASE_VERSION}-linux-${POST_LINUX_ARCH}.debug.tar.gz" -C "$work"
           file "$work/post" | tee "$RUNNER_TEMP/post.file"
           grep -q 'statically linked' "$RUNNER_TEMP/post.file"
+          grep -q ', stripped' "$RUNNER_TEMP/post.file"
+          file "$work/post.debug" | tee "$RUNNER_TEMP/post.debug.file"
+          grep -q 'with debug_info, not stripped' "$RUNNER_TEMP/post.debug.file"
           [[ -L "$work/postd" && "$(readlink "$work/postd")" == post ]]
           for image in debian:12-slim alpine; do
             got=$(docker run --rm -v "$work/post:/post:ro" "$image" /post --version | tr -d '\r')
