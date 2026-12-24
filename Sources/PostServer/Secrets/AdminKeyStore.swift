@@ -80,14 +80,16 @@ public final class AdminKeyStore: Sendable {
             .sorted { $0.createdAt > $1.createdAt }
     }
 
-    public func delete(id: String) throws {
-        let id = id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard Self.isAdminAccount(id) else {
+    /// Deletes the key with this ID. Returns the ID as stored.
+    @discardableResult
+    public func delete(id: String) throws -> String {
+        guard let id = KeyDigest.id(in: id, prefix: Self.accountPrefix) else {
             throw AdminKeyStoreError.invalidID
         }
         guard try store.delete(.apiKey, account: id) else {
             throw AdminKeyStoreError.notFound(id)
         }
+        return id
     }
 
     /// Whether a secret store account of `SecretKind.apiKey` holds an admin key.
@@ -105,6 +107,17 @@ public final class AdminKeyStore: Sendable {
 
 /// The digests that stand in for keys where the keys themselves must not appear.
 enum KeyDigest {
+    /// The key ID in `text`, normalized, or nil if it is none: `prefix` and 12 hex digits. What
+    /// is not an ID may be the key itself, given by mistake, so callers don't repeat it.
+    static func id(in text: String?, prefix: String) -> String? {
+        guard let text = text?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), text.hasPrefix(prefix) else {
+            return nil
+        }
+        let digits = text.utf8.dropFirst(prefix.utf8.count)
+        let isHex = digits.allSatisfy { (0x30...0x39).contains($0) || (0x61...0x66).contains($0) }
+        return digits.count == 12 && isHex ? text : nil
+    }
+
     /// The SHA-256 of `text`, as 64 lowercase hex digits.
     static func sha256Hex(_ text: String) -> String {
         SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined()

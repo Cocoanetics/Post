@@ -90,23 +90,26 @@ public final class APIKeyStore: Sendable {
             .sorted { $0.createdAt > $1.createdAt }
     }
 
-    public func delete(token: String) throws {
+    /// Deletes the key with this token. Returns its ID.
+    @discardableResult
+    public func delete(token: String) throws -> String {
         let normalizedToken = try Self.normalizedToken(token)
         guard try store.delete(.apiKey, account: normalizedToken) else {
             throw APIKeyStoreError.notFound(normalizedToken)
         }
+        return Self.keyID(forToken: normalizedToken)
     }
 
-    /// Deletes the key whose `keyID(forToken:)` is `id`.
-    public func delete(id: String) throws {
-        let id = id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard id.hasPrefix(Self.idPrefix) else {
+    /// Deletes the key whose `keyID(forToken:)` is `id`. Returns that ID.
+    @discardableResult
+    public func delete(id: String) throws -> String {
+        guard let id = KeyDigest.id(in: id, prefix: Self.idPrefix) else {
             throw APIKeyStoreError.invalidID
         }
         guard let record = try listKeys().first(where: { Self.keyID(forToken: $0.token) == id }) else {
             throw APIKeyStoreError.idNotFound(id)
         }
-        try delete(token: record.token)
+        return try delete(token: record.token)
     }
 
     // MARK: - Encoding

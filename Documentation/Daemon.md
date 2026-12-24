@@ -267,7 +267,10 @@ browser sign-in itself, and sends only the result.
   anything, the CLI checks that the socket file belongs to the current user or root, so a socket
   planted by another user never receives a password.
 - **Audit log.** Every management call is logged, admitted or refused: who made it, from where,
-  and what it did, never a password, token or key. On macOS the lines stay on disk:
+  and what it did, never a password, token or key. With [`remoteAdmin`](#remote-admin), the HTTP
+  port refuses a request without a valid key before it knows which tool was asked for. That is
+  logged too, without the tool: the first five a minute of each kind (no key, a wrong admin key,
+  another wrong key), and the rest as a number. On macOS the lines stay on disk:
   `log show --last 7d --predicate 'subsystem == "com.cocoanetics.Post" AND category == "Audit"'`.
   On Linux they go to stderr with the daemon's other output (`journalctl -u postd`), under
   `com.cocoanetics.Post.Audit`.

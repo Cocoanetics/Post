@@ -194,7 +194,7 @@ public actor PostServer {
     /// Failed admin key attempts per client address.
     internal var adminAuthenticationLimiter = AdminAuthenticationLimiter()
     /// The keys an HTTP port that serves remote admin admits (see `authorizeHTTPRequest`).
-    internal nonisolated let httpKeyGate = HTTPKeyGate()
+    internal nonisolated let httpKeyGate: HTTPKeyGate
     private var scopedServerIDsByToken: [String: Set<String>] = [:]
     private var scopesByToken: [String: Set<String>] = [:]
     private var apiKeyScopesPrimed = false
@@ -245,6 +245,7 @@ public actor PostServer {
         self.configurationFile = configurationFile
         self.managementAccess = managementAccess
         self.auditLogger = auditLogger
+        self.httpKeyGate = HTTPKeyGate(auditLogger: auditLogger)
     }
 
     /// Where the secrets live, for messages such as "stored in the login keychain".
@@ -291,13 +292,16 @@ public actor PostServer {
     /// a request without a valid API key or admin key is refused before any tool runs, even
     /// while no API key exists, when the other transports need none.
     ///
-    /// The rate limit does not count what is refused here: the handler is given the token, not
-    /// the client's address (Cocoanetics/SwiftMCP#381).
+    /// What it refuses goes to the audit log, without the tool the request asks for, which is
+    /// not read yet. The rate limit does not count it: the handler is given the token, not the
+    /// client's address (Cocoanetics/SwiftMCP#381).
     public nonisolated func authorizeHTTPRequest(token: String?) -> HTTPSSETransport.AuthorizationResult {
-        guard let token = token?.trimmingCharacters(in: .whitespacesAndNewlines), !token.isEmpty else {
-            return .unauthorized("An API key or admin key is required.")
+        let token = Self.nonEmpty(token)
+        if let token, httpKeyGate.admits(token) {
+            return .authorized
         }
-        return httpKeyGate.admits(token) ? .authorized : .unauthorized("Invalid API key or admin key.")
+        httpKeyGate.logRefusal(of: token)
+        return .unauthorized(token == nil ? "An API key or admin key is required." : "Invalid API key or admin key.")
     }
 
     /// Starts configured IMAP IDLE watches (dedicated connections via SwiftMail) for servers
@@ -399,8 +403,12 @@ public actor PostServer {
     /// - Parameter id: The key's ID (key-…), as listAPIKeys reports it
     @MCPTool
     public func deleteAPIKey(token: String? = nil, id: String? = nil) async throws -> String {
-        let named = token.map { APIKeyStore.keyID(forToken: $0) } ?? Self.auditID(id, prefix: APIKeyStore.idPrefix)
-        try await authorizeManagement(ManagementAction("deleteAPIKey", "key \(named)"))
+        // Read once, for the log and the deletion: MCP clients send an argument they leave out
+        // as an empty string, and that is no token.
+        let token = Self.nonEmpty(token)
+        let id = Self.nonEmpty(id)
+        let named = token.map(APIKeyStore.keyID(forToken:)) ?? KeyDigest.id(in: id, prefix: APIKeyStore.idPrefix)
+        try await authorizeManagement(ManagementAction("deleteAPIKey", "key \(named ?? "(no ID)")"))
         return try deleteAPIKeyNow(token: token, id: id)
     }
 
@@ -427,8 +435,8 @@ public actor PostServer {
     /// - Parameter id: The key's ID (admin-…)
     @MCPTool
     public func deleteAdminKey(id: String) async throws -> String {
-        let named = Self.auditID(id, prefix: AdminKeyStore.accountPrefix)
-        try await authorizeManagement(ManagementAction("deleteAdminKey", "key \(named)", socketOnly: true))
+        let named = KeyDigest.id(in: id, prefix: AdminKeyStore.accountPrefix)
+        try await authorizeManagement(ManagementAction("deleteAdminKey", "key \(named ?? "(no ID)")", socketOnly: true))
         return try deleteAdminKeyNow(id: id)
     }
 

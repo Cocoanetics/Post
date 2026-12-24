@@ -46,8 +46,8 @@ public enum ManagementError: Error, LocalizedError, Equatable, Sendable {
 /// What a management tool is asked to do, for the one authorization check and the audit log.
 /// `detail` names the targets, never a secret.
 ///
-/// An audit line names the caller first, then the tool, and at most 300 characters of
-/// detail: the unified log cuts long lines, and no argument may push the caller out of one.
+/// An audit line names the caller first, then the tool, and at most 300 bytes of detail:
+/// the unified log cuts long lines, and no argument may push the caller out of one.
 struct ManagementAction: Sendable, CustomStringConvertible {
     let tool: String
     let detail: String
@@ -61,10 +61,7 @@ struct ManagementAction: Sendable, CustomStringConvertible {
     }
 
     var description: String {
-        guard !detail.isEmpty else {
-            return tool
-        }
-        return "\(tool) (\(detail.prefix(300))\(detail.count > 300 ? "…" : ""))"
+        detail.isEmpty ? tool : "\(tool) (\(detail.cut(toUTF8Bytes: 300)))"
     }
 }
 
@@ -163,28 +160,45 @@ extension PostServer {
         }
     }
 
-    /// A value from a caller as the audit log shows it: quoted, with control characters
-    /// escaped and cut at 200 characters, so it can neither forge nor flood log lines.
+    /// A value from a caller as a log line shows it: quoted, in printable ASCII with everything
+    /// else escaped, and cut after 200 bytes, so it can neither forge nor flood log lines.
+    ///
+    /// Counted in bytes, not Characters: a letter with any number of combining accents is one
+    /// Character. All of non-ASCII is escaped because it has line breaks of its own (U+0085,
+    /// U+2028) and marks that reorder what a terminal shows.
     static func auditValue(_ value: String?) -> String {
         guard let value else {
             return "-"
         }
-        return String(value.prefix(200)).debugDescription
-    }
-
-    /// The ID of a key as the audit log shows it. Anything without the ID's `prefix` is left
-    /// out: it may be the key itself, given by mistake.
-    static func auditID(_ id: String?, prefix: String) -> String {
-        guard let id else {
-            return "-"
+        var shown = ""
+        for scalar in value.unicodeScalars {
+            let next = scalar.escaped(asASCII: true)
+            guard shown.utf8.count + next.utf8.count <= 200 else {
+                return "\"\(shown)…\""
+            }
+            shown += next
         }
-        return id.lowercased().hasPrefix(prefix) ? auditValue(id) : "(not an ID)"
+        return "\"\(shown)\""
     }
 
-    /// A list from a caller as the audit log shows it, at most 20 values.
+    /// A list from a caller as a log line shows it, at most 20 values.
     static func auditList(_ values: [String]) -> String {
         let shown = values.prefix(20).map { auditValue($0) }
         return "[" + shown.joined(separator: ", ") + (values.count > shown.count ? ", …" : "") + "]"
+    }
+}
+
+private extension String {
+    /// The string's start in at most `limit` bytes of UTF-8, then an ellipsis if that cut it.
+    func cut(toUTF8Bytes limit: Int) -> String {
+        guard utf8.count > limit else {
+            return self
+        }
+        var end = utf8.index(startIndex, offsetBy: limit)
+        while end.samePosition(in: unicodeScalars) == nil {
+            end = utf8.index(before: end)
+        }
+        return String(unicodeScalars[..<end]) + "…"
     }
 }
 
@@ -214,11 +228,11 @@ extension PostServer {
         }
 
         let record = try apiKeyStore.createKey(allowedServerIDs: serverIDs, scopes: scopeList)
+        auditLogger.notice("API key \(APIKeyStore.keyID(forToken: record.token)) created.")
         // Same step, no suspension in between: the key works on the next request, and the
         // first key makes keys required for every other caller at once.
         let count = try primeAPIKeyScopes()
-        logger.info("API key created for servers [\(record.allowedServerIDs.joined(separator: ", "))]; \(count) key(s) now.")
-        auditLogger.notice("API key \(APIKeyStore.keyID(forToken: record.token)) created.")
+        logger.info("API key created for servers \(Self.auditList(record.allowedServerIDs)); \(count) key(s) now.")
         return APIKeyInfo(record)
     }
 
@@ -229,14 +243,16 @@ extension PostServer {
     }
 
     internal func deleteAPIKeyNow(token: String?, id: String?) throws -> String {
-        switch (Self.nonEmpty(token), Self.nonEmpty(id)) {
+        let deleted: String
+        switch (token, id) {
         case (let token?, nil):
-            try apiKeyStore.delete(token: token)
+            deleted = try apiKeyStore.delete(token: token)
         case (nil, let id?):
-            try apiKeyStore.delete(id: id)
+            deleted = try apiKeyStore.delete(id: id)
         default:
             throw ManagementError.apiKeyToDelete
         }
+        auditLogger.notice("API key \(deleted) deleted.")
         // Same step: the deleted key is refused from the next request on.
         let count = try primeAPIKeyScopes()
         logger.info("API key deleted; \(count) key(s) left.")
@@ -249,19 +265,19 @@ extension PostServer {
 extension PostServer {
     internal func createAdminKeyNow(label: String?) throws -> NewAdminKey {
         let (record, key) = try adminKeyStore.create(label: label)
+        auditLogger.notice("Admin key \(record.id) created.")
         // Same step, no suspension in between: the key works on the next request.
         _ = try primeAPIKeyScopes()
-        auditLogger.notice("Admin key \(record.id) created.")
         return NewAdminKey(
             key: key, id: record.id, label: record.label,
             createdAt: ISO8601DateFormatter().string(from: record.createdAt))
     }
 
     internal func deleteAdminKeyNow(id: String) throws -> String {
-        try adminKeyStore.delete(id: id)
+        let deleted = try adminKeyStore.delete(id: id)
+        auditLogger.notice("Admin key \(deleted) deleted.")
         // Same step: the deleted key is refused from the next request on.
         _ = try primeAPIKeyScopes()
-        auditLogger.notice("Admin key \(Self.auditValue(id)) deleted.")
         return "Admin key deleted."
     }
 }
@@ -336,7 +352,7 @@ extension PostServer {
         try credentialStore.store(
             id: server, host: resolvedHost, port: resolvedPort, username: resolvedUsername,
             password: resolvedPassword, type: credentialProtocol.credentialType, security: resolvedSecurity)
-        logger.info("\(credentialProtocol.label) login stored for server '\(server)'.")
+        logger.info("\(credentialProtocol.label) login stored for server \(Self.auditValue(server)).")
         await refreshAfterCredentialChange(serverId: server)
 
         return CredentialInfo(
@@ -354,7 +370,7 @@ extension PostServer {
             throw ManagementError.invalidPort(port)
         }
         try credentialStore.storeOAuth(id: server, host: host, port: port, credentials: credentials)
-        logger.info("OAuth login stored for server '\(server)'.")
+        logger.info("OAuth login stored for server \(Self.auditValue(server)).")
         await refreshAfterCredentialChange(serverId: server)
 
         return CredentialInfo(
@@ -365,7 +381,7 @@ extension PostServer {
     internal func deleteCredentialNow(server: String, credentialProtocol: CredentialProtocol) async throws -> String {
         let server = try Self.normalizedServerID(server)
         try credentialStore.delete(label: server, type: credentialProtocol.credentialType)
-        logger.info("\(credentialProtocol.label) login deleted for server '\(server)'.")
+        logger.info("\(credentialProtocol.label) login deleted for server \(Self.auditValue(server)).")
         await refreshAfterCredentialChange(serverId: server)
         return "\(credentialProtocol.label) credential deleted."
     }

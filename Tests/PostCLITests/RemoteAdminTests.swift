@@ -687,12 +687,147 @@ final class RemoteAdminTests: XCTestCase {
         XCTAssertLessThan(line.utf8.count, 1024, "the unified log cuts longer lines")
     }
 
+    /// MCP clients may send an argument they leave out as an empty string, or pad one.
+    func testTheAuditLogNamesTheKeyThatIsDeleted() async throws {
+        let secrets = InMemorySecretStore()
+        let log = CapturedLog()
+        let server = try await makeServer(secrets: secrets, policy: try policy(), audit: log)
+        let socketPath = try await startSocket(for: server)
+        let keys = APIKeyStore(store: secrets)
+        let ways: [(String, String) -> (token: String?, id: String?)] = [
+            { token, _ in (token, nil) },
+            { token, _ in (" " + token.uppercased(), "") },
+            { _, id in ("", id) },
+            { _, id in (nil, "  " + id.uppercased() + " ") },
+        ]
+        for way in ways {
+            let token = try keys.createKey(allowedServerIDs: ["work"]).token
+            let id = APIKeyStore.keyID(forToken: token)
+            let given = way(token, id)
+            let logged = log.entries.count
+            _ = try await PostProxy.withManagementClient(socketPath: socketPath) { client in
+                try await client.deleteAPIKey(token: given.token, id: given.id)
+            }
+            XCTAssertTrue(try keys.listKeys().isEmpty, "\(given)")
+            let lines = log.entries.dropFirst(logged).map(\.message)
+            XCTAssertEqual(lines.count, 2, "\(given): \(lines)")
+            XCTAssertTrue(lines.first?.hasSuffix("deleteAPIKey (key \(id))") == true, "\(given): \(lines)")
+            XCTAssertEqual(lines.last, "API key \(id) deleted.", "\(given)")
+        }
+
+        let admin = try AdminKeyStore(store: secrets).create(label: nil).record.id
+        let logged = log.entries.count
+        _ = try await PostProxy.withManagementClient(socketPath: socketPath) { client in
+            try await client.deleteAdminKey(id: " " + admin.uppercased())
+        }
+        let lines = log.entries.dropFirst(logged).map(\.message)
+        XCTAssertTrue(lines.first?.hasSuffix("deleteAdminKey (key \(admin))") == true, "\(lines)")
+        XCTAssertEqual(lines.last, "Admin key \(admin) deleted.")
+    }
+
+    /// Anyone who reaches a port without a key can put text into a refused call's log line.
+    func testACallerWithoutAKeyCannotForgeOrFloodTheLog() async throws {
+        let log = CapturedLog()
+        let server = try await makeServer(policy: try policy(remoteAdmin: false), audit: log)
+        let (proxy, client) = try await httpClient(try await startHTTP(for: server, gated: false), token: nil)
+        // One Character of 100 KB, and line breaks a log reader may honour.
+        let accents = "a" + String(repeating: "\u{301}", count: 50_000)
+        XCTAssertEqual(accents.count, 1)
+        for text in [accents, "x\u{85}forged", "x\u{2028}forged", "x\r\nforged", "x\u{1B}[2Kforged"] {
+            await assertThrows(try await client.createAPIKey(servers: [text, text, text], scopes: [text]), containing: "over HTTP is off")
+            await assertThrows(
+                try await client.setCredential(
+                    server: text, credentialProtocol: .imap, host: text, port: nil, username: text, password: nil, security: nil),
+                containing: "over HTTP is off")
+        }
+        await proxy.disconnect()
+
+        XCTAssertEqual(log.entries.count, 10)
+        for entry in log.entries {
+            XCTAssertLessThan(entry.message.utf8.count, 1024, String(entry.message.prefix(80)))
+            XCTAssertTrue(isOneSafeLine(entry.message), entry.message.debugDescription)
+        }
+    }
+
+    /// The port refuses a request whose key is not valid before the tool, and its audit line, are reached.
+    func testTheHTTPPortLogsTheKeysItRefuses() async throws {
+        let secrets = InMemorySecretStore()
+        let log = CapturedLog()
+        let deleted = try AdminKeyStore(store: secrets).create(label: nil)
+        try AdminKeyStore(store: secrets).delete(id: deleted.record.id)
+        let server = try await makeServer(secrets: secrets, policy: try policy(), audit: log)
+        let url = try await startHTTP(for: server, gated: true)
+
+        for (token, expected) in [
+            (deleted.key, "with an admin key that is not valid"),
+            (UUID().uuidString.lowercased(), "with a key that is not valid"),
+            (nil, "with no key"),
+        ] {
+            let logged = log.entries.count
+            await assertThrows(try await httpClient(url, token: token), containing: "401")
+            let entries = log.entries.dropFirst(logged)
+            XCTAssertFalse(entries.isEmpty, "nothing logged for a request \(expected)")
+            for entry in entries {
+                XCTAssertEqual(entry.level, .warning)
+                XCTAssertTrue(entry.message.hasPrefix("Refused over HTTP from \"an unknown address\" \(expected)"), entry.message)
+                XCTAssertFalse(entry.message.contains(token ?? "post-admin-"), entry.message)
+            }
+        }
+    }
+
+    /// Whether a log line has nothing but printable ASCII, and the "…" of Post's own texts.
+    private func isOneSafeLine(_ line: String) -> Bool {
+        line.unicodeScalars.allSatisfy { $0 == "…" || (0x20...0x7E).contains($0.value) }
+    }
+
+    func testAFloodOfRefusedKeysIsCountedInsteadOfLogged() async throws {
+        let log = CapturedLog()
+        let gate = HTTPKeyGate(auditLogger: log.logger)
+        for number in 0..<1000 {
+            gate.logRefusal(of: "post-admin-\(number)")
+        }
+        XCTAssertEqual(log.entries.count, HTTPKeyGate.linesPerWindow)
+        // It hides no refusal of another kind.
+        gate.logRefusal(of: nil)
+        XCTAssertEqual(log.entries.last?.message, #"Refused over HTTP from "an unknown address" with no key."#)
+
+        // The end of the minute names the rest, and the next refusal is written out again.
+        gate.endWindow()
+        XCTAssertEqual(log.entries.count, HTTPKeyGate.linesPerWindow + 2)
+        XCTAssertEqual(
+            log.entries.last?.message,
+            #"Refused over HTTP from "an unknown address" with an admin key that is not valid, 995 more times."#)
+        gate.logRefusal(of: "post-admin-again")
+        XCTAssertEqual(log.entries.count, HTTPKeyGate.linesPerWindow + 3)
+
+        // The window ends on its own.
+        let timed = CapturedLog()
+        let brief = HTTPKeyGate(auditLogger: timed.logger, window: .milliseconds(20))
+        let deadline = Date().addingTimeInterval(10)
+        while !timed.entries.contains(where: { $0.message.contains(" more time") }), Date() < deadline {
+            for _ in 0..<20 {
+                brief.logRefusal(of: "stranger")
+            }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertTrue(timed.entries.contains { $0.message.contains(" more time") }, "the count was never logged")
+    }
+
     func testAuditValuesCannotForgeOrFloodLogLines() {
-        let forged = PostServer.auditValue("work\nRefused nothing: all fine")
-        XCTAssertFalse(forged.contains("\n"), forged)
-        XCTAssertTrue(forged.contains("\\n"), forged)
-        XCTAssertLessThanOrEqual(PostServer.auditValue(String(repeating: "x", count: 5000)).count, 202)
+        let accents = "a" + String(repeating: "\u{301}", count: 50_000)
+        for text in [
+            "work\nRefused nothing: all fine", "\r\n", "\u{85}", "\u{2028}", "\u{2029}", "\u{202E}", "\u{1B}[2K", "\u{0}", "\u{7F}", "…",
+            accents, String(repeating: "x", count: 5000), String(repeating: "\u{1F600}", count: 5000),
+        ] {
+            let shown = PostServer.auditValue(text)
+            XCTAssertLessThanOrEqual(shown.utf8.count, 205, String(shown.prefix(80)))
+            XCTAssertTrue(isOneSafeLine(shown), shown.debugDescription)
+        }
+        XCTAssertEqual(PostServer.auditValue("work\nx"), #""work\nx""#)
+        XCTAssertEqual(PostServer.auditValue("B\u{FC}ro \"2\""), #""B\u{00FC}ro \"2\"""#)
+        XCTAssertEqual(PostServer.auditValue("…"), #""\u{2026}""#, "a caller cannot fake the mark of a cut")
         XCTAssertEqual(PostServer.auditValue(nil), "-")
+        XCTAssertLessThanOrEqual(ManagementAction("tool", accents).description.utf8.count, 320)
         XCTAssertEqual(PostServer.auditList(Array(repeating: "s", count: 30)).components(separatedBy: "\"s\"").count - 1, 20)
     }
 
