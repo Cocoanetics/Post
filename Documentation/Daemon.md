@@ -303,8 +303,8 @@ user (`sudo -u post -H post …`) in that case.
 ### Remote admin
 
 > **Not usable yet.** This version refuses every management call over HTTP. To accept one, the
-> daemon has to see that it came over HTTPS through your proxy, which SwiftMCP does not let it
-> read from a request yet ([SwiftMCP#381](https://github.com/Cocoanetics/SwiftMCP/issues/381)).
+> daemon has to see that it came over HTTPS through your proxy, which the SwiftMCP release it is
+> built with does not show it ([SwiftMCP#381](https://github.com/Cocoanetics/SwiftMCP/issues/381)).
 > The settings and admin keys below can be set up already.
 
 Remote admin is for running Post as a server and managing its keys and logins from another
