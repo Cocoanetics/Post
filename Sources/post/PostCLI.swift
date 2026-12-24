@@ -46,6 +46,7 @@ struct PostCLI: AsyncParsableCommand {
 
     private static let configurationSubcommands: [ParsableCommand.Type] = [
         Credential.self,
-        APIKey.self
+        APIKey.self,
+        AdminKey.self
     ]
 }

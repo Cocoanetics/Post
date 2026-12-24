@@ -511,7 +511,7 @@ final class DaemonManagementTests: XCTestCase {
         let key = try await PostProxy.withManagementClient(socketPath: daemon.socketPath) { client in
             try await client.createAPIKey(servers: ["work"], scopes: ["smtp"])
         }
-        XCTAssertEqual(try APIKeyStore(store: daemon.secrets).listKeys().map(\.token), [key.token])
+        XCTAssertEqual(try APIKeyStore(store: daemon.secrets).listKeys().map(\.token), [try XCTUnwrap(key.token)])
     }
 }
 
@@ -525,6 +525,7 @@ final class CLISecretAccessTests: XCTestCase {
             .appendingPathComponent("Sources/post", isDirectory: true)
         let forbidden = [
             "APIKeyStore",          // API keys
+            "AdminKeyStore",        // admin keys of remote admin (#82)
             "CredentialStore",      // CredentialStore, KeychainCredentialStore, OAuthCredentialStore
             "SecretStore",          // SecretStore(s), KeychainSecretStore, FileSecretStore, InMemorySecretStore
             "SecretItem",

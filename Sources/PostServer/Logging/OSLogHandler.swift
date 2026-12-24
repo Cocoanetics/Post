@@ -23,21 +23,7 @@ struct OSLogHandler: LogHandler {
     }
 
     func log(event: Logging.LogEvent) {
-        let type: OSLogType
-        switch event.level {
-        case .trace, .debug:
-            type = .debug
-        case .info, .notice:
-            type = .info
-        case .warning:
-            type = .default
-        case .error:
-            type = .error
-        case .critical:
-            type = .fault
-        }
-
-        os_log("%{public}@", log: log, type: type, event.message.description)
+        os_log("%{public}@", log: log, type: event.level.osLogType, event.message.description)
     }
 }
 #endif

@@ -10,6 +10,10 @@ public enum ManagementError: Error, LocalizedError, Equatable, Sendable {
     case missingValue(field: String, server: String, credentialProtocol: String)
     case invalidPort(Int)
     case invalidSecurity(String)
+    /// `deleteAPIKey` was given neither or both of a token and an ID.
+    case apiKeyToDelete
+    /// A remote admin left out the password, which only a caller over the socket may.
+    case passwordRequired(server: String, credentialProtocol: String)
 
     public var errorDescription: String? {
         switch self {
@@ -25,27 +29,176 @@ public enum ManagementError: Error, LocalizedError, Equatable, Sendable {
             return "Invalid port \(port). Use 1 to 65535."
         case .invalidSecurity(let value):
             return "Invalid security '\(value)'. Use 'tls' or 'starttls'."
+        case .apiKeyToDelete:
+            return "Name the API key to delete by its token or by its ID (key-…), not both."
+        case .passwordRequired(let server, let credentialProtocol):
+            return """
+                No password given for the \(credentialProtocol) login of server '\(server)'. A remote admin gives the \
+                password itself: the daemon never fills in the one from ~/.post.json for a call over HTTP, \
+                which could send it to a host of the caller's choosing.
+                """
         }
     }
 }
 
 // MARK: - Authorization
 
+/// What a management tool is asked to do, for the one authorization check and the audit log.
+/// `detail` names the targets, never a secret.
+///
+/// An audit line names the caller first, then the tool, and at most 300 bytes of detail:
+/// the unified log cuts long lines, and no argument may push the caller out of one.
+struct ManagementAction: Sendable, CustomStringConvertible {
+    let tool: String
+    let detail: String
+    /// The tool is only for callers over the socket: admin keys, importing passwords.
+    let socketOnly: Bool
+
+    init(_ tool: String, _ detail: String = "", socketOnly: Bool = false) {
+        self.tool = tool
+        self.detail = detail
+        self.socketOnly = socketOnly
+    }
+
+    var description: String {
+        detail.isEmpty ? tool : "\(tool) (\(detail.cut(toUTF8Bytes: 300)))"
+    }
+}
+
 extension PostServer {
-    /// Throws unless the current request came over the Unix socket from a caller the
-    /// management policy allows. Reads the peer credentials of this request's own session,
-    /// never `lastSocketCaller`, and ignores any API key the request carries.
-    internal func assertManagementAllowed() async throws {
-        let peer = await Session.current?.peerCredentials
+    /// The one check every management tool makes: throws unless the current request may run
+    /// `action`, and writes the audit log either way. Reads this request's own session, never
+    /// `lastSocketCaller`; an API key never counts.
+    @discardableResult
+    internal func authorizeManagement(_ action: ManagementAction) async throws -> ManagementGrant {
+        try authorizeManagement(action, caller: await currentManagementCaller(), now: Date())
+    }
+
+    /// `authorizeManagement(_:)` for a caller and a time given explicitly, as tests give them.
+    @discardableResult
+    internal func authorizeManagement(_ action: ManagementAction, caller: ManagementCaller, now: Date) throws -> ManagementGrant {
+        // Failed admin keys count per client once a request gets as far as the key check:
+        // HTTPS through a trusted proxy, for a tool a remote admin may use.
+        var limitedAddress: String?
+        if case .http(let request) = caller, managementAccess.remoteAdmin, !action.socketOnly,
+           managementAccess.isHTTPS(request) {
+            let address = managementAccess.clientAddress(of: request) ?? "unknown"
+            if let until = adminAuthenticationLimiter.lockedUntil(address, now: now) {
+                let seconds = max(1, Int(until.timeIntervalSince(now).rounded(.up)))
+                let error = ManagementAccessError.tooManyFailedAttempts(retryAfterSeconds: seconds)
+                auditLogger.warning("Refused \(auditDescription(refused: caller)): \(action): \(error.localizedDescription)")
+                throw error
+            }
+            limitedAddress = address
+        }
+
+        let grant: ManagementGrant
         do {
-            try managementAccess.authorize(peer)
+            grant = try managementAccess.authorize(caller, socketOnly: action.socketOnly)
         } catch {
-            logger.warning("Management call refused (\(peer.map(String.init(describing:)) ?? "not over the Unix socket")).")
+            auditLogger.warning("Refused \(auditDescription(refused: caller)): \(action): \(error.localizedDescription)")
+            if error as? ManagementAccessError == .adminKeyRequired, let limitedAddress,
+               let until = adminAuthenticationLimiter.recordFailure(limitedAddress, now: now) {
+                auditLogger.warning(
+                    "Admin key attempts from \(Self.auditValue(limitedAddress)) are refused until \(until) after repeated failures.")
+            }
             throw error
         }
-        if let peer {
-            logger.info("Management call over the Unix socket from \(peer)")
+        if let limitedAddress {
+            adminAuthenticationLimiter.recordSuccess(limitedAddress)
         }
+        auditLogger.notice("\(Self.auditDescription(granted: grant)): \(action)")
+        return grant
+    }
+
+    /// How the current request reached the daemon, for `authorizeManagement`.
+    internal func currentManagementCaller() async -> ManagementCaller {
+        guard let session = Session.current else {
+            return .other
+        }
+        if let peer = await session.peerCredentials {
+            return .socket(peer)
+        }
+        guard await session.transport is HTTPSSETransport else {
+            return .other
+        }
+        let token = await Self.currentAccessToken(session: session)
+        // No peer address and no forwarded headers: SwiftMCP does not show a request's to
+        // tools yet (Cocoanetics/SwiftMCP#381). Without them the policy cannot tell HTTPS
+        // through a trusted proxy from plain HTTP, so it refuses every call over HTTP.
+        return .http(RemoteManagementRequest(adminKey: token.flatMap(adminKey(forToken:)), presentedToken: token != nil))
+    }
+
+    /// The admin key `token` is, if it is one.
+    internal func adminKey(forToken token: String) -> AdminKeyInfo? {
+        adminKeysByHash[KeyDigest.sha256Hex(token)].map(AdminKeyInfo.init)
+    }
+
+    /// Who was admitted, for the audit log.
+    static func auditDescription(granted grant: ManagementGrant) -> String {
+        switch grant {
+        case .socket(let peer):
+            return "\(peer) over the Unix socket"
+        case .remote(let id, let label, let address):
+            let name = label.map { "\(id) (\(auditValue($0)))" } ?? id
+            return "admin key \(name) from \(auditValue(address ?? "an unknown address")) over HTTPS"
+        }
+    }
+
+    /// Who was refused, for the audit log: never more than the policy believes of a request.
+    func auditDescription(refused caller: ManagementCaller) -> String {
+        switch caller {
+        case .socket(let peer):
+            return "from \(peer) over the Unix socket"
+        case .other:
+            return "from a caller neither over the Unix socket nor over HTTP"
+        case .http(let request):
+            let key = request.adminKey.map { "admin key \($0.id)" }
+                ?? (request.presentedToken ? "a token that is no admin key" : "no token")
+            let address = managementAccess.clientAddress(of: request) ?? "an unknown address"
+            return "over HTTP from \(Self.auditValue(address)) with \(key)"
+        }
+    }
+
+    /// A value from a caller as a log line shows it: quoted, in printable ASCII with everything
+    /// else escaped, and cut after 200 bytes, so it can neither forge nor flood log lines.
+    ///
+    /// Counted in bytes, not Characters: a letter with any number of combining accents is one
+    /// Character. All of non-ASCII is escaped because it has line breaks of its own (U+0085,
+    /// U+2028) and marks that reorder what a terminal shows.
+    static func auditValue(_ value: String?) -> String {
+        guard let value else {
+            return "-"
+        }
+        var shown = ""
+        for scalar in value.unicodeScalars {
+            let next = scalar.escaped(asASCII: true)
+            guard shown.utf8.count + next.utf8.count <= 200 else {
+                return "\"\(shown)…\""
+            }
+            shown += next
+        }
+        return "\"\(shown)\""
+    }
+
+    /// A list from a caller as a log line shows it, at most 20 values.
+    static func auditList(_ values: [String]) -> String {
+        let shown = values.prefix(20).map { auditValue($0) }
+        return "[" + shown.joined(separator: ", ") + (values.count > shown.count ? ", …" : "") + "]"
+    }
+}
+
+private extension String {
+    /// The string's start in at most `limit` bytes of UTF-8, then an ellipsis if that cut it.
+    func cut(toUTF8Bytes limit: Int) -> String {
+        guard utf8.count > limit else {
+            return self
+        }
+        var end = utf8.index(startIndex, offsetBy: limit)
+        while end.samePosition(in: unicodeScalars) == nil {
+            end = utf8.index(before: end)
+        }
+        return String(unicodeScalars[..<end]) + "…"
     }
 }
 
@@ -75,15 +228,31 @@ extension PostServer {
         }
 
         let record = try apiKeyStore.createKey(allowedServerIDs: serverIDs, scopes: scopeList)
+        auditLogger.notice("API key \(APIKeyStore.keyID(forToken: record.token)) created.")
         // Same step, no suspension in between: the key works on the next request, and the
         // first key makes keys required for every other caller at once.
         let count = try primeAPIKeyScopes()
-        logger.info("API key created for servers [\(record.allowedServerIDs.joined(separator: ", "))]; \(count) key(s) now.")
+        logger.info("API key created for servers \(Self.auditList(record.allowedServerIDs)); \(count) key(s) now.")
         return APIKeyInfo(record)
     }
 
-    internal func deleteAPIKeyNow(token: String) throws -> String {
-        try apiKeyStore.delete(token: token)
+    /// The API keys with their IDs, and with their tokens only for a caller over the socket:
+    /// a remote admin never gets a token back.
+    internal func listAPIKeysNow(grant: ManagementGrant) throws -> [APIKeyInfo] {
+        try apiKeyStore.listKeys().map { APIKeyInfo($0, includingToken: !grant.isRemote) }
+    }
+
+    internal func deleteAPIKeyNow(token: String?, id: String?) throws -> String {
+        let deleted: String
+        switch (token, id) {
+        case (let token?, nil):
+            deleted = try apiKeyStore.delete(token: token)
+        case (nil, let id?):
+            deleted = try apiKeyStore.delete(id: id)
+        default:
+            throw ManagementError.apiKeyToDelete
+        }
+        auditLogger.notice("API key \(deleted) deleted.")
         // Same step: the deleted key is refused from the next request on.
         let count = try primeAPIKeyScopes()
         logger.info("API key deleted; \(count) key(s) left.")
@@ -91,10 +260,36 @@ extension PostServer {
     }
 }
 
+// MARK: - Admin keys
+
+extension PostServer {
+    internal func createAdminKeyNow(label: String?) throws -> NewAdminKey {
+        let (record, key) = try adminKeyStore.create(label: label)
+        auditLogger.notice("Admin key \(record.id) created.")
+        // Same step, no suspension in between: the key works on the next request.
+        _ = try primeAPIKeyScopes()
+        return NewAdminKey(
+            key: key, id: record.id, label: record.label,
+            createdAt: ISO8601DateFormatter().string(from: record.createdAt))
+    }
+
+    internal func deleteAdminKeyNow(id: String) throws -> String {
+        let deleted = try adminKeyStore.delete(id: id)
+        auditLogger.notice("Admin key \(deleted) deleted.")
+        // Same step: the deleted key is refused from the next request on.
+        _ = try primeAPIKeyScopes()
+        return "Admin key deleted."
+    }
+}
+
 // MARK: - Credentials
 
 extension PostServer {
-    internal func credentialDefaultsNow(server: String, credentialProtocol: CredentialProtocol) throws -> CredentialDefaults {
+    /// - Parameter grant: Who asks. For a remote admin no password counts as known, since
+    ///   `setCredentialNow` fills none in for one.
+    internal func credentialDefaultsNow(
+        server: String, credentialProtocol: CredentialProtocol, grant: ManagementGrant
+    ) throws -> CredentialDefaults {
         let server = try Self.normalizedServerID(server)
         let fallback = try credentialFallback(server: server, credentialProtocol: credentialProtocol)
         return CredentialDefaults(
@@ -102,10 +297,12 @@ extension PostServer {
             port: fallback.port,
             username: fallback.username,
             security: fallback.security?.rawValue,
-            hasPassword: fallback.password?.isEmpty == false,
+            hasPassword: !grant.isRemote && fallback.password?.isEmpty == false,
             defaultPort: credentialProtocol.defaultPort)
     }
 
+    /// - Parameter grant: Who is storing it. A remote admin must give the password: filled in
+    ///   from `~/.post.json`, it would go to whatever host the caller names.
     internal func setCredentialNow(
         server: String,
         credentialProtocol: CredentialProtocol,
@@ -113,7 +310,8 @@ extension PostServer {
         port: Int?,
         username: String?,
         password: String?,
-        security: String?
+        security: String?,
+        grant: ManagementGrant
     ) async throws -> CredentialInfo {
         let server = try Self.normalizedServerID(server)
         let fallback = try credentialFallback(server: server, credentialProtocol: credentialProtocol)
@@ -130,6 +328,8 @@ extension PostServer {
         let resolvedPassword: String
         if let password, !password.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             resolvedPassword = password
+        } else if grant.isRemote {
+            throw ManagementError.passwordRequired(server: server, credentialProtocol: credentialProtocol.rawValue)
         } else if let fallbackPassword = fallback.password, !fallbackPassword.isEmpty {
             resolvedPassword = fallbackPassword
         } else {
@@ -152,7 +352,7 @@ extension PostServer {
         try credentialStore.store(
             id: server, host: resolvedHost, port: resolvedPort, username: resolvedUsername,
             password: resolvedPassword, type: credentialProtocol.credentialType, security: resolvedSecurity)
-        logger.info("\(credentialProtocol.label) login stored for server '\(server)'.")
+        logger.info("\(credentialProtocol.label) login stored for server \(Self.auditValue(server)).")
         await refreshAfterCredentialChange(serverId: server)
 
         return CredentialInfo(
@@ -170,7 +370,7 @@ extension PostServer {
             throw ManagementError.invalidPort(port)
         }
         try credentialStore.storeOAuth(id: server, host: host, port: port, credentials: credentials)
-        logger.info("OAuth login stored for server '\(server)'.")
+        logger.info("OAuth login stored for server \(Self.auditValue(server)).")
         await refreshAfterCredentialChange(serverId: server)
 
         return CredentialInfo(
@@ -181,7 +381,7 @@ extension PostServer {
     internal func deleteCredentialNow(server: String, credentialProtocol: CredentialProtocol) async throws -> String {
         let server = try Self.normalizedServerID(server)
         try credentialStore.delete(label: server, type: credentialProtocol.credentialType)
-        logger.info("\(credentialProtocol.label) login deleted for server '\(server)'.")
+        logger.info("\(credentialProtocol.label) login deleted for server \(Self.auditValue(server)).")
         await refreshAfterCredentialChange(serverId: server)
         return "\(credentialProtocol.label) credential deleted."
     }

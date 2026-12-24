@@ -129,15 +129,24 @@ public struct PostConfiguration: Codable, Sendable {
   /// over the daemon's socket next to the daemon's own user and root. When set, the
   /// socket is created `0660` with this group. In `~/.post.json` a string or a number.
   public let adminGroup: String?
+  /// Lets a client with an admin key manage API keys and credentials over HTTP, through a
+  /// TLS-terminating proxy in `trustedProxies` (#82). Off unless set, so `httpPort` alone
+  /// never exposes management. With it, every HTTP request needs a valid key.
+  public let remoteAdmin: Bool
+  /// The reverse proxies, as IP addresses or CIDR ranges, whose `X-Forwarded-Proto` and
+  /// `X-Forwarded-For` the daemon believes. A request from anywhere else is plain HTTP to it.
+  public let trustedProxies: [String]
 
   public init(
     servers: [String: ServerConfiguration], httpPort: Int?, socketPath: String? = nil,
-    adminGroup: String? = nil
+    adminGroup: String? = nil, remoteAdmin: Bool = false, trustedProxies: [String] = []
   ) {
     self.servers = servers
     self.httpPort = httpPort
     self.socketPath = socketPath
     self.adminGroup = adminGroup
+    self.remoteAdmin = remoteAdmin
+    self.trustedProxies = trustedProxies
   }
 
   private enum CodingKeys: String, CodingKey {
@@ -145,6 +154,8 @@ public struct PostConfiguration: Codable, Sendable {
     case httpPort
     case socketPath
     case adminGroup
+    case remoteAdmin
+    case trustedProxies
   }
 
   public func encode(to encoder: Encoder) throws {
@@ -153,6 +164,12 @@ public struct PostConfiguration: Codable, Sendable {
     try container.encodeIfPresent(httpPort, forKey: .httpPort)
     try container.encodeIfPresent(socketPath, forKey: .socketPath)
     try container.encodeIfPresent(adminGroup, forKey: .adminGroup)
+    if remoteAdmin {
+      try container.encode(remoteAdmin, forKey: .remoteAdmin)
+    }
+    if !trustedProxies.isEmpty {
+      try container.encode(trustedProxies, forKey: .trustedProxies)
+    }
   }
 
   private struct SocketPathSetting: Decodable {
@@ -182,6 +199,8 @@ public struct PostConfiguration: Codable, Sendable {
     } else {
       adminGroup = try container.decodeIfPresent(String.self, forKey: .adminGroup)
     }
+    remoteAdmin = try container.decodeIfPresent(Bool.self, forKey: .remoteAdmin) ?? false
+    trustedProxies = try container.decodeIfPresent([String].self, forKey: .trustedProxies) ?? []
 
     do {
       servers =
@@ -242,12 +261,15 @@ public struct PostConfiguration: Codable, Sendable {
 
     return PostConfiguration(
       servers: mergedServers, httpPort: file?.httpPort, socketPath: file?.socketPath,
-      adminGroup: file?.adminGroup)
+      adminGroup: file?.adminGroup, remoteAdmin: file?.remoteAdmin ?? false,
+      trustedProxies: file?.trustedProxies ?? [])
   }
 
   /// A copy with `servers` replaced and every other setting kept.
   public func replacingServers(_ servers: [String: ServerConfiguration]) -> PostConfiguration {
-    PostConfiguration(servers: servers, httpPort: httpPort, socketPath: socketPath, adminGroup: adminGroup)
+    PostConfiguration(
+      servers: servers, httpPort: httpPort, socketPath: socketPath, adminGroup: adminGroup,
+      remoteAdmin: remoteAdmin, trustedProxies: trustedProxies)
   }
 
   /// The servers whose logins still have plain-text passwords in the configuration file,

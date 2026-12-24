@@ -50,7 +50,8 @@ extension PostCLI {
                 let key = try await PostProxy.withManagementClient { client in
                     try await client.createAPIKey(servers: serverIDs, scopes: scopeList)
                 }
-                print("API key: \(key.token)")
+                print("API key: \(key.token ?? "-")")
+                print("ID: \(key.id)")
                 print("Allowed servers: \(key.servers.joined(separator: ", "))")
                 print("Scopes: \(key.scopes.joined(separator: ", "))")
             }
@@ -72,20 +73,29 @@ extension PostCLI {
                 for key in keys {
                     let servers = key.servers.joined(separator: ", ")
                     let scopes = key.scopes.joined(separator: ", ")
-                    print("\(key.token)  \(key.createdAt)  servers:[\(servers)]  scopes:[\(scopes)]")
+                    print("\(key.token ?? key.id)  \(key.id)  \(key.createdAt)  servers:[\(servers)]  scopes:[\(scopes)]")
                 }
             }
         }
 
         struct Delete: AsyncParsableCommand {
-            static let configuration = CommandConfiguration(abstract: "Delete a stored API key")
+            static let configuration = CommandConfiguration(abstract: "Delete a stored API key, by its token or its ID")
 
             @Option(name: .long, help: "API key token (UUID)")
-            var token: String
+            var token: String?
+
+            @Option(name: .long, help: "API key ID (key-…), as `post api-key list` shows it")
+            var id: String?
+
+            func validate() throws {
+                guard (token == nil) != (id == nil) else {
+                    throw ValidationError("Give either --token or --id.")
+                }
+            }
 
             func run() async throws {
                 let message = try await PostProxy.withManagementClient { client in
-                    try await client.deleteAPIKey(token: token)
+                    try await client.deleteAPIKey(token: token, id: id)
                 }
                 print(message)
             }

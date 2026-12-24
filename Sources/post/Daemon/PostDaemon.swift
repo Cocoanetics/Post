@@ -96,6 +96,7 @@ extension PostDaemon {
             // the daemon (`post credential set`), which only the daemon may do (#71).
             let configuration = try PostServer.loadDaemonConfiguration()
             let adminGroupID = try configuration.adminGroup.map(ManagementAccessPolicy.resolveGroup)
+            let trustedProxies = try ManagementAccessPolicy.resolveTrustedProxies(configuration.trustedProxies)
 
             #if canImport(OSLog)
             LoggingSystem.bootstrap { label in
@@ -116,12 +117,22 @@ extension PostDaemon {
 
             let server = PostServer(
                 configuration: configuration,
-                managementAccess: ManagementAccessPolicy(adminGroupID: adminGroupID))
+                managementAccess: ManagementAccessPolicy(
+                    adminGroupID: adminGroupID, remoteAdmin: configuration.remoteAdmin,
+                    trustedProxies: trustedProxies))
 
             // Plain-text passwords in ~/.post.json keep working, but only an explicit
             // `post credential import` moves them into the secret store (#73).
             if let warning = configuration.passwordsInFileWarning(store: server.secretStoreDisplayName) {
                 daemonLogger.warning("\(warning)")
+            }
+            if configuration.remoteAdmin {
+                daemonLogger.notice("\"remoteAdmin\" is set: every HTTP request needs an API key or admin key.")
+                daemonLogger.warning("""
+                    Management over HTTP stays refused: this version cannot see a request's peer address or \
+                    X-Forwarded-Proto yet (Cocoanetics/SwiftMCP#381), so it cannot tell HTTPS through a trusted \
+                    proxy from plain HTTP.
+                    """)
             }
             var transports: [any Transport] = []
 
@@ -156,7 +167,8 @@ extension PostDaemon {
                 mode: adminGroupID == nil ? 0o600 : 0o660, groupID: adminGroupID)
 
             // Other MCP clients: TCP with a Bonjour advertisement where Network.framework
-            // exists, and HTTP+SSE when `httpPort` is set. Both require an API key once one exists.
+            // exists, and HTTP+SSE when `httpPort` is set. Both require an API key once one
+            // exists; with `remoteAdmin`, HTTP always requires one.
             #if canImport(Network)
             let tcpTransport: TCPBonjourTransport? = TCPBonjourTransport(server: server, instanceName: PostServer.Client.serverName)
             #else
@@ -169,7 +181,7 @@ extension PostDaemon {
                 daemonLogger.info("MCP Unix socket listening on \(socketPath)")
 
                 if let httpPort = configuration.httpPort {
-                    let httpTransport = HTTPSSETransport(server: server, port: httpPort)
+                    let httpTransport = httpTransport(server: server, port: httpPort, remoteAdmin: configuration.remoteAdmin)
                     try await httpTransport.start()
                     transports.append(httpTransport)
                     daemonLogger.info("MCP HTTP+SSE transport listening on http://\(ProcessInfo.processInfo.hostName):\(httpTransport.port)/sse")
@@ -227,11 +239,22 @@ extension PostDaemon {
             }
         }
 
+        /// The HTTP+SSE transport of `httpPort`. Remote admin puts the port within reach of other
+        /// machines, so with it no request without a valid key gets to a tool, even while no API
+        /// key exists (#82).
+        static func httpTransport(
+            server: PostServer, host: String = ProcessInfo.processInfo.hostName, port: Int, remoteAdmin: Bool
+        ) -> HTTPSSETransport {
+            let transport = HTTPSSETransport(server: server, host: host, port: port)
+            if remoteAdmin {
+                transport.authorizationHandler = { token in server.authorizeHTTPRequest(token: token) }
+            }
+            return transport
+        }
+
         private static var daemonLogURL: URL {
             FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(daemonLogRelativePath)
         }
-
-    
     }
 
     struct Run: AsyncParsableCommand {

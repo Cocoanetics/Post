@@ -38,6 +38,9 @@ public final class APIKeyStore: Sendable {
     public enum APIKeyStoreError: Error, LocalizedError {
         case invalidToken
         case notFound(String)
+        case idNotFound(String)
+        /// Not the form of an ID, perhaps the token itself, so it is not repeated.
+        case invalidID
 
         public var errorDescription: String? {
             switch self {
@@ -45,9 +48,23 @@ public final class APIKeyStore: Sendable {
                 return "Token must be a valid UUID."
             case .notFound(let token):
                 return "No API key found for token '\(token)'."
+            case .idNotFound(let id):
+                return "No API key with ID '\(id)'."
+            case .invalidID:
+                return "An API key's ID has the form key-…, as `post api-key list` shows it; give a token as the token."
             }
         }
     }
+
+    /// The key's ID: `key-` and the first 12 hex digits of the token's SHA-256. It names a
+    /// key in listings and logs without giving the token away, and keys stored before IDs
+    /// existed have one too.
+    public static func keyID(forToken token: String) -> String {
+        let normalized = token.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return idPrefix + String(KeyDigest.sha256Hex(normalized).prefix(12))
+    }
+
+    static let idPrefix = "key-"
 
     public func createKey(allowedServerIDs: [String], scopes: [String]? = nil) throws -> APIKeyRecord {
         let record = APIKeyRecord(
@@ -64,18 +81,35 @@ public final class APIKeyStore: Sendable {
         try loadRecord(forToken: Self.normalizedToken(token))?.allowedServerIDs
     }
 
-    /// All keys, newest first. A record that cannot be read is skipped.
+    /// All keys, newest first. A record that cannot be read is skipped, and admin keys,
+    /// which share the namespace (see `AdminKeyStore`), are not API keys.
     public func listKeys() throws -> [APIKeyRecord] {
         try store.list(.apiKey)
+            .filter { !AdminKeyStore.isAdminAccount($0.account) }
             .compactMap { try? loadRecord(forToken: $0.account) }
             .sorted { $0.createdAt > $1.createdAt }
     }
 
-    public func delete(token: String) throws {
+    /// Deletes the key with this token. Returns its ID.
+    @discardableResult
+    public func delete(token: String) throws -> String {
         let normalizedToken = try Self.normalizedToken(token)
         guard try store.delete(.apiKey, account: normalizedToken) else {
             throw APIKeyStoreError.notFound(normalizedToken)
         }
+        return Self.keyID(forToken: normalizedToken)
+    }
+
+    /// Deletes the key whose `keyID(forToken:)` is `id`. Returns that ID.
+    @discardableResult
+    public func delete(id: String) throws -> String {
+        guard let id = KeyDigest.id(in: id, prefix: Self.idPrefix) else {
+            throw APIKeyStoreError.invalidID
+        }
+        guard let record = try listKeys().first(where: { Self.keyID(forToken: $0.token) == id }) else {
+            throw APIKeyStoreError.idNotFound(id)
+        }
+        return try delete(token: record.token)
     }
 
     // MARK: - Encoding
