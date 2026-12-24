@@ -24,6 +24,19 @@ public struct APIKeyInfo: Codable, Sendable, Equatable {
         self.createdAt = createdAt
     }
 
+    /// Reads the answer of a daemon that predates key IDs too, as one still running after an
+    /// upgrade does: failing here would lose the token of a key it has just created.
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let token = try container.decodeIfPresent(String.self, forKey: .token)
+        self.init(
+            id: try container.decodeIfPresent(String.self, forKey: .id) ?? token.map(APIKeyStore.keyID(forToken:)) ?? "-",
+            token: token,
+            servers: try container.decode([String].self, forKey: .servers),
+            scopes: try container.decode([String].self, forKey: .scopes),
+            createdAt: try container.decode(String.self, forKey: .createdAt))
+    }
+
     init(_ record: APIKeyStore.APIKeyRecord, includingToken: Bool = true) {
         self.init(
             id: APIKeyStore.keyID(forToken: record.token),

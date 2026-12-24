@@ -68,7 +68,8 @@ final class RemoteAdminTests: XCTestCase {
     private func makeServer(
         configurationJSON: String? = twoServers,
         secrets: InMemorySecretStore = InMemorySecretStore(),
-        policy: ManagementAccessPolicy
+        policy: ManagementAccessPolicy,
+        audit: CapturedLog = CapturedLog()
     ) async throws -> PostServer {
         let folder = try makeShortTemporaryFolder()
         let configurationFile = URL(fileURLWithPath: folder).appendingPathComponent("post.json")
@@ -78,7 +79,7 @@ final class RemoteAdminTests: XCTestCase {
         let configuration = try PostServer.loadDaemonConfiguration(from: configurationFile, secretStore: secrets)
         let server = PostServer(
             configuration: configuration, secretStore: secrets,
-            configurationFile: configurationFile, managementAccess: policy)
+            configurationFile: configurationFile, managementAccess: policy, auditLogger: audit.logger)
         _ = try await server.primeAPIKeyScopes()
         servers.append(server)
         return server
@@ -110,6 +111,17 @@ final class RemoteAdminTests: XCTestCase {
         if let token {
             await proxy.setMeta(["accessToken": .string(token)])
         }
+        try await proxy.connect()
+        return (proxy, PostProxy(proxy: proxy))
+    }
+
+    /// A client that sends its key only in the `Authorization` header, as MCP clients other
+    /// than SwiftMCP's do.
+    private func bearerClient(
+        _ url: URL, key: String, era: MCPClientEraPreference
+    ) async throws -> (MCPServerProxy, PostProxy) {
+        let proxy = MCPServerProxy(config: .sse(config: MCPServerSseConfig(url: url, headers: ["Authorization": "Bearer \(key)"])))
+        await proxy.setEraPreference(era)
         try await proxy.connect()
         return (proxy, PostProxy(proxy: proxy))
     }
@@ -324,10 +336,17 @@ final class RemoteAdminTests: XCTestCase {
         let local = try await server.listAPIKeysNow(grant: .socket(PeerCredentials(uid: UInt32(geteuid()), gid: 20, pid: 1)))
         XCTAssertEqual(Set(local.compactMap(\.token)), [first.token, second.token])
 
+        // A daemon that predates the IDs leaves them out; its answer still decodes.
+        let old = #"{"token": "\#(first.token)", "servers": ["work"], "scopes": ["imap"], "createdAt": "2026-12-24T00:00:00Z"}"#
+        let decoded = try JSONDecoder().decode(APIKeyInfo.self, from: Data(old.utf8))
+        XCTAssertEqual(decoded.token, first.token)
+        XCTAssertEqual(decoded.id, APIKeyStore.keyID(forToken: first.token))
+
         // A key's ID is enough to delete it.
         _ = try await server.deleteAPIKeyNow(token: nil, id: APIKeyStore.keyID(forToken: first.token))
         XCTAssertEqual(try keys.listKeys().map(\.token), [second.token])
         await assertThrows(try await server.deleteAPIKeyNow(token: nil, id: "key-000000000000"), containing: "No API key with ID")
+        await assertThrows(try await server.deleteAPIKeyNow(token: nil, id: second.token), containing: "has the form key-…")
         await assertThrows(try await server.deleteAPIKeyNow(token: second.token, id: "key-1"), containing: "not both")
         await assertThrows(try await server.deleteAPIKeyNow(token: nil, id: nil), containing: "by its token or by its ID")
     }
@@ -352,6 +371,10 @@ final class RemoteAdminTests: XCTestCase {
                 containing: "A remote admin gives the password itself")
         }
         XCTAssertTrue(try CredentialStore(store: secrets).list().isEmpty, "nothing was stored")
+        // So its client is told there is none to fill in, and asks for it.
+        let defaults = try await server.credentialDefaultsNow(server: "work", credentialProtocol: .imap, grant: remote)
+        XCTAssertFalse(defaults.hasPassword)
+        XCTAssertEqual(defaults.host, "imap.work.invalid")
 
         _ = try await server.setCredentialNow(
             server: "work", credentialProtocol: .imap, host: "imap.new.invalid", port: nil, username: nil,
@@ -389,6 +412,8 @@ final class RemoteAdminTests: XCTestCase {
         let record = String(decoding: stored.data, as: UTF8.self)
         XCTAssertFalse(record.contains(made.key), record)
         XCTAssertTrue(record.contains(KeyDigest.sha256Hex(made.key)), record)
+        // A Post that predates admin keys reads the record as an API key's, fails and skips it.
+        XCTAssertThrowsError(try JSONDecoder().decode(APIKeyStore.APIKeyRecord.self, from: stored.data))
 
         // An admin key is no API key: it is not listed as one, grants no mail access, and does
         // not make keys required for anyone else.
@@ -498,10 +523,17 @@ final class RemoteAdminTests: XCTestCase {
         XCTAssertEqual(server.authorizeHTTPRequest(token: nil).isAuthorized, false)
         XCTAssertEqual(server.authorizeHTTPRequest(token: "   ").isAuthorized, false)
 
+        // The tools refuse such a request themselves, should one get past the gate.
         let ungated = try await startHTTP(for: server, gated: false)
-        let (open, openClient) = try await httpClient(ungated, token: nil)
+        let (past, pastClient) = try await httpClient(ungated, token: nil)
+        await assertThrows(try await pastClient.listServers(), containing: "API key is required")
+        await past.disconnect()
+
+        // Without remote admin nothing changes: no key is needed until one exists.
+        let plain = try await makeServer(policy: try policy(remoteAdmin: false))
+        let (open, openClient) = try await httpClient(try await startHTTP(for: plain, gated: false), token: nil)
         let openly = try await openClient.listServers().map(\.id)
-        XCTAssertEqual(openly, ["home", "work"], "without remote admin, as before")
+        XCTAssertEqual(openly, ["home", "work"])
         await open.disconnect()
 
         // A valid API key passes the gate and reaches the mail tools it may use; an admin key
@@ -528,6 +560,30 @@ final class RemoteAdminTests: XCTestCase {
         XCTAssertEqual(server.authorizeHTTPRequest(token: admin.key).isAuthorized, false)
     }
 
+    func testARevokedKeyGetsNoMailAccessOverTheHTTPPort() async throws {
+        let secrets = InMemorySecretStore()
+        let admin = try AdminKeyStore(store: secrets).create(label: nil)
+        let server = try await makeServer(secrets: secrets, policy: try policy())
+        let url = try await startHTTP(for: server, gated: true)
+
+        // The client keeps a session open that carries the key.
+        let (open, openClient) = try await bearerClient(url, key: admin.key, era: .legacy)
+        defer { Task { await open.disconnect() } }
+        await assertThrows(try await openClient.listServers(), containing: "Invalid API key")
+
+        try AdminKeyStore(store: secrets).delete(id: admin.record.id)
+        _ = try await server.primeAPIKeyScopes()
+
+        // SwiftMCP admits a token that any open session carries without asking the gate, and
+        // then leaves the new session without one. No API key exists, but a request over this
+        // port without a key is still refused.
+        let (again, againClient) = try await bearerClient(url, key: admin.key, era: .modern)
+        defer { Task { await again.disconnect() } }
+        await assertThrows(try await againClient.listServers(), containing: "API key is required")
+        await assertThrows(try await againClient.listFolders(serverId: "work"), containing: "API key is required")
+        await assertThrows(try await againClient.sendDraft(uid: 1, serverId: "work"), containing: "API key is required")
+    }
+
     // MARK: - Settings and the audit log
 
     func testRemoteAdminSettingsDecodeAndAreOffByDefault() throws {
@@ -550,6 +606,85 @@ final class RemoteAdminTests: XCTestCase {
         let loaded = try PostConfiguration.load(from: file, credentialStore: CredentialStore(store: InMemorySecretStore()))
         XCTAssertTrue(loaded.remoteAdmin)
         XCTAssertEqual(loaded.trustedProxies, ["::1"])
+    }
+
+    /// The line of every management call, over a real socket and over HTTP: who and what, and
+    /// none of the passwords, tokens and keys the calls carry or return.
+    func testEveryManagementCallIsLoggedWithoutItsSecrets() async throws {
+        let secrets = InMemorySecretStore()
+        let log = CapturedLog()
+        let server = try await makeServer(secrets: secrets, policy: try policy(remoteAdmin: false), audit: log)
+        let socketPath = try await startSocket(for: server)
+        var forbidden = ["given-password", "client-secret", "access-token", "refresh-token", "old-secret", "home-secret"]
+
+        let (token, adminKey) = try await PostProxy.withManagementClient(socketPath: socketPath) { client in
+            let key = try await client.createAPIKey(servers: ["work"], scopes: nil)
+            let token = try XCTUnwrap(key.token)
+            _ = try await client.listAPIKeys()
+            // Given as the wrong argument, a token or a key is still not logged.
+            await assertThrows(try await client.deleteAPIKey(token: nil, id: token), containing: "has the form key-…")
+            _ = try await client.deleteAPIKey(token: token, id: nil)
+            _ = try await client.credentialDefaults(server: "work", credentialProtocol: .imap)
+            _ = try await client.setCredential(
+                server: "work", credentialProtocol: .smtp, host: "smtp.new.invalid", port: 465, username: "me",
+                password: "given-password", security: nil)
+            _ = try await client.storeOAuthCredential(
+                server: "work", host: "imap.new.invalid", port: 993, email: "me@work", clientID: "client",
+                clientSecret: "client-secret", accessToken: "access-token", refreshToken: "refresh-token", expiresAt: nil,
+                tokenEndpoint: URL(string: "https://oauth.invalid/token")!, smtpHost: nil, smtpPort: nil)
+            _ = try await client.listCredentials(credentialProtocol: nil)
+            _ = try await client.deleteCredential(server: "work", credentialProtocol: .smtp)
+            _ = try await client.importCredentials(server: "home", keepConfig: true)
+            let admin = try await client.createAdminKey(label: "laptop")
+            _ = try await client.listAdminKeys()
+            await assertThrows(try await client.deleteAdminKey(id: admin.key), containing: "not by the key itself")
+            _ = try await client.deleteAdminKey(id: admin.id)
+            return (token, admin.key)
+        }
+        forbidden += [token, adminKey]
+
+        let admitted = log.entries
+        let caller = "uid=\(geteuid()) "
+        for tool in [
+            "createAPIKey", "listAPIKeys", "deleteAPIKey", "credentialDefaults", "setCredential", "storeOAuthCredential",
+            "listCredentials", "deleteCredential", "importCredentials", "createAdminKey", "listAdminKeys", "deleteAdminKey",
+        ] {
+            XCTAssertTrue(
+                admitted.contains { $0.message.hasPrefix(caller) && $0.message.contains("over the Unix socket: \(tool)") },
+                "\(tool) is not in the audit log")
+        }
+
+        // A refused call names its tool too. It says no more of its address than is known.
+        let url = try await startHTTP(for: server, gated: false)
+        let (proxy, client) = try await httpClient(url, token: "bearer-of-a-stranger")
+        await callEveryManagementTool(client, refusedWith: "over HTTP is off")
+        await proxy.disconnect()
+        let refused = log.entries.dropFirst(admitted.count)
+        XCTAssertEqual(refused.count, 8)
+        for entry in refused {
+            XCTAssertEqual(entry.level, .warning)
+            XCTAssertTrue(entry.message.hasPrefix("Refused over HTTP from \"an unknown address\" with a token that is no admin key: "), entry.message)
+        }
+        forbidden.append("bearer-of-a-stranger")
+
+        for entry in log.entries {
+            // `.info` and below are not kept on disk on macOS.
+            XCTAssertGreaterThanOrEqual(entry.level, .notice, entry.message)
+            for secret in forbidden {
+                XCTAssertFalse(entry.message.contains(secret), "the audit log contains \(secret): \(entry.message)")
+            }
+        }
+    }
+
+    func testALongArgumentCannotPushTheCallerOutOfTheLine() async throws {
+        let log = CapturedLog()
+        let server = try await makeServer(policy: try policy(), audit: log)
+        let flood = Array(repeating: String(repeating: "x", count: 5000), count: 50)
+        try await server.authorizeManagement(
+            ManagementAction("createAPIKey", "servers \(PostServer.auditList(flood))"), caller: viaProxy(key: laptop), now: Date())
+        let line = try XCTUnwrap(log.entries.last?.message)
+        XCTAssertTrue(line.hasPrefix("admin key admin-0123456789ab (\"laptop\") from \"203.0.113.7\" over HTTPS: createAPIKey ("), line)
+        XCTAssertLessThan(line.utf8.count, 1024, "the unified log cuts longer lines")
     }
 
     func testAuditValuesCannotForgeOrFloodLogLines() {
@@ -580,6 +715,37 @@ final class RemoteAdminTests: XCTestCase {
         XCTAssertEqual(Logger.Level.error.osLogType, .error)
     }
     #endif
+}
+
+/// Collects what a logger writes.
+private final class CapturedLog: @unchecked Sendable {
+    typealias Entry = (level: Logger.Level, message: String)
+
+    private let lock = NSLock()
+    private var captured: [Entry] = []
+
+    var entries: [Entry] {
+        lock.withLock { captured }
+    }
+
+    var logger: Logger {
+        Logger(label: "test.audit") { _ in Handler(log: self) }
+    }
+
+    private struct Handler: LogHandler {
+        let log: CapturedLog
+        var logLevel: Logger.Level = .trace
+        var metadata: Logger.Metadata = [:]
+
+        subscript(metadataKey key: String) -> Logger.Metadata.Value? {
+            get { metadata[key] }
+            set { metadata[key] = newValue }
+        }
+
+        func log(event: LogEvent) {
+            log.lock.withLock { log.captured.append((event.level, event.message.description)) }
+        }
+    }
 }
 
 private extension HTTPSSETransport.AuthorizationResult {

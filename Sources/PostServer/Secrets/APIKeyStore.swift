@@ -39,6 +39,8 @@ public final class APIKeyStore: Sendable {
         case invalidToken
         case notFound(String)
         case idNotFound(String)
+        /// Not the form of an ID, perhaps the token itself, so it is not repeated.
+        case invalidID
 
         public var errorDescription: String? {
             switch self {
@@ -48,6 +50,8 @@ public final class APIKeyStore: Sendable {
                 return "No API key found for token '\(token)'."
             case .idNotFound(let id):
                 return "No API key with ID '\(id)'."
+            case .invalidID:
+                return "An API key's ID has the form key-…, as `post api-key list` shows it; give a token as the token."
             }
         }
     }
@@ -57,8 +61,10 @@ public final class APIKeyStore: Sendable {
     /// existed have one too.
     public static func keyID(forToken token: String) -> String {
         let normalized = token.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return "key-" + String(KeyDigest.sha256Hex(normalized).prefix(12))
+        return idPrefix + String(KeyDigest.sha256Hex(normalized).prefix(12))
     }
+
+    static let idPrefix = "key-"
 
     public func createKey(allowedServerIDs: [String], scopes: [String]? = nil) throws -> APIKeyRecord {
         let record = APIKeyRecord(
@@ -94,6 +100,9 @@ public final class APIKeyStore: Sendable {
     /// Deletes the key whose `keyID(forToken:)` is `id`.
     public func delete(id: String) throws {
         let id = id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard id.hasPrefix(Self.idPrefix) else {
+            throw APIKeyStoreError.invalidID
+        }
         guard let record = try listKeys().first(where: { Self.keyID(forToken: $0.token) == id }) else {
             throw APIKeyStoreError.idNotFound(id)
         }

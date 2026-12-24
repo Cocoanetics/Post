@@ -205,7 +205,7 @@ public actor PostServer {
     internal let logger = Logger(label: "com.cocoanetics.Post.PostServer")
     /// Every management call, admitted or refused: who, what and from where, never a secret.
     /// At `.notice` and above, which the unified log on macOS keeps on disk.
-    internal let auditLogger = Logger(label: "com.cocoanetics.Post.Audit")
+    internal let auditLogger: Logger
 
     internal var idleWatchTasks: [String: Task<Void, Never>] = [:]
     private static let idleDiagnosticLogger = Logger(label: "com.cocoanetics.Post.IDLE.Diagnostics")
@@ -229,11 +229,13 @@ public actor PostServer {
     ///   - configurationFile: The configuration file, reread after a login changes.
     ///   - managementAccess: Who may manage API keys and credentials: over the socket, and
     ///     with remote admin an admin key over HTTPS.
+    ///   - auditLogger: Where management calls are logged.
     public init(
         configuration: PostConfiguration,
         secretStore: any SecretStore = SecretStores.default,
         configurationFile: URL = PostConfiguration.defaultFileURL,
-        managementAccess: ManagementAccessPolicy = ManagementAccessPolicy()
+        managementAccess: ManagementAccessPolicy = ManagementAccessPolicy(),
+        auditLogger: Logger = Logger(label: "com.cocoanetics.Post.Audit")
     ) {
         let credentialStore = CredentialStore(store: secretStore)
         self.connectionManager = IMAPConnectionManager(configuration: configuration, credentialStore: credentialStore)
@@ -242,6 +244,7 @@ public actor PostServer {
         self.credentialStore = credentialStore
         self.configurationFile = configurationFile
         self.managementAccess = managementAccess
+        self.auditLogger = auditLogger
     }
 
     /// Where the secrets live, for messages such as "stored in the login keychain".
@@ -287,6 +290,9 @@ public actor PostServer {
     /// The authorization handler of the HTTP transport while it serves remote admin (#82):
     /// a request without a valid API key or admin key is refused before any tool runs, even
     /// while no API key exists, when the other transports need none.
+    ///
+    /// The rate limit does not count what is refused here: the handler is given the token, not
+    /// the client's address (Cocoanetics/SwiftMCP#381).
     public nonisolated func authorizeHTTPRequest(token: String?) -> HTTPSSETransport.AuthorizationResult {
         guard let token = token?.trimmingCharacters(in: .whitespacesAndNewlines), !token.isEmpty else {
             return .unauthorized("An API key or admin key is required.")
@@ -393,8 +399,8 @@ public actor PostServer {
     /// - Parameter id: The key's ID (key-…), as listAPIKeys reports it
     @MCPTool
     public func deleteAPIKey(token: String? = nil, id: String? = nil) async throws -> String {
-        let named = token.map { APIKeyStore.keyID(forToken: $0) } ?? id ?? "-"
-        try await authorizeManagement(ManagementAction("deleteAPIKey", "key \(Self.auditValue(named))"))
+        let named = token.map { APIKeyStore.keyID(forToken: $0) } ?? Self.auditID(id, prefix: APIKeyStore.idPrefix)
+        try await authorizeManagement(ManagementAction("deleteAPIKey", "key \(named)"))
         return try deleteAPIKeyNow(token: token, id: id)
     }
 
@@ -421,20 +427,22 @@ public actor PostServer {
     /// - Parameter id: The key's ID (admin-…)
     @MCPTool
     public func deleteAdminKey(id: String) async throws -> String {
-        try await authorizeManagement(ManagementAction("deleteAdminKey", "key \(Self.auditValue(id))", socketOnly: true))
+        let named = Self.auditID(id, prefix: AdminKeyStore.accountPrefix)
+        try await authorizeManagement(ManagementAction("deleteAdminKey", "key \(named)", socketOnly: true))
         return try deleteAdminKeyNow(id: id)
     }
 
     /// What is already known for a server's IMAP or SMTP login (host, port, username, security, and
-    /// whether ~/.post.json has a password), so a client asks only for the rest. Returns no secret.
-    /// Management tool: over the daemon's Unix socket, or for an admin key over HTTPS.
+    /// whether ~/.post.json has a password to fill in, which it never does for a remote admin), so a
+    /// client asks only for the rest. Returns no secret. Management tool: over the daemon's Unix
+    /// socket, or for an admin key over HTTPS.
     /// - Parameter server: Server ID
     /// - Parameter credentialProtocol: Which login: imap or smtp
     @MCPTool
     public func credentialDefaults(server: String, credentialProtocol: CredentialProtocol = .imap) async throws -> CredentialDefaults {
-        try await authorizeManagement(ManagementAction(
+        let grant = try await authorizeManagement(ManagementAction(
             "credentialDefaults", "server \(Self.auditValue(server)), \(credentialProtocol.rawValue)"))
-        return try credentialDefaultsNow(server: server, credentialProtocol: credentialProtocol)
+        return try credentialDefaultsNow(server: server, credentialProtocol: credentialProtocol, grant: grant)
     }
 
     /// Stores a server's IMAP or SMTP password login in the daemon's secret store, replacing the
@@ -2053,6 +2061,22 @@ public actor PostServer {
         logger.debug("Tool call over the Unix socket from \(peer)")
     }
 
+    /// Whether a call without a key is refused: once an API key exists, and always on the HTTP
+    /// port of remote admin, which other machines reach.
+    ///
+    /// That port's gate (`authorizeHTTPRequest`) is not enough. SwiftMCP admits a token that an
+    /// open session carries without asking the gate, even a key deleted since, and then leaves
+    /// the new session without a token, which must not read as "no key needed".
+    private func requiresKey(_ session: Session) async -> Bool {
+        if apiKeyRequiredForMCP {
+            return true
+        }
+        guard managementAccess.remoteAdmin else {
+            return false
+        }
+        return await session.transport is HTTPSSETransport
+    }
+
     internal func allowedServerIDsForCurrentSession() async throws -> Set<String>? {
         guard let session = Session.current else {
             return nil
@@ -2060,7 +2084,7 @@ public actor PostServer {
         await noteSocketCaller(session)
 
         guard let accessToken = await Self.currentAccessToken(session: session) else {
-            if apiKeyRequiredForMCP {
+            if await requiresKey(session) {
                 throw PostServerError.apiKeyRequired
             }
             return nil
@@ -2090,7 +2114,7 @@ public actor PostServer {
         }
         
         guard let accessToken = await Self.currentAccessToken(session: session) else {
-            if apiKeyRequiredForMCP {
+            if await requiresKey(session) {
                 throw PostServerError.apiKeyRequired
             }
             return

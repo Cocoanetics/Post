@@ -45,6 +45,9 @@ public enum ManagementError: Error, LocalizedError, Equatable, Sendable {
 
 /// What a management tool is asked to do, for the one authorization check and the audit log.
 /// `detail` names the targets, never a secret.
+///
+/// An audit line names the caller first, then the tool, and at most 300 characters of
+/// detail: the unified log cuts long lines, and no argument may push the caller out of one.
 struct ManagementAction: Sendable, CustomStringConvertible {
     let tool: String
     let detail: String
@@ -58,7 +61,10 @@ struct ManagementAction: Sendable, CustomStringConvertible {
     }
 
     var description: String {
-        detail.isEmpty ? tool : "\(tool) (\(detail))"
+        guard !detail.isEmpty else {
+            return tool
+        }
+        return "\(tool) (\(detail.prefix(300))\(detail.count > 300 ? "…" : ""))"
     }
 }
 
@@ -83,7 +89,7 @@ extension PostServer {
             if let until = adminAuthenticationLimiter.lockedUntil(address, now: now) {
                 let seconds = max(1, Int(until.timeIntervalSince(now).rounded(.up)))
                 let error = ManagementAccessError.tooManyFailedAttempts(retryAfterSeconds: seconds)
-                auditLogger.warning("Refused \(action) \(auditDescription(refused: caller)): \(error.localizedDescription)")
+                auditLogger.warning("Refused \(auditDescription(refused: caller)): \(action): \(error.localizedDescription)")
                 throw error
             }
             limitedAddress = address
@@ -93,7 +99,7 @@ extension PostServer {
         do {
             grant = try managementAccess.authorize(caller, socketOnly: action.socketOnly)
         } catch {
-            auditLogger.warning("Refused \(action) \(auditDescription(refused: caller)): \(error.localizedDescription)")
+            auditLogger.warning("Refused \(auditDescription(refused: caller)): \(action): \(error.localizedDescription)")
             if error as? ManagementAccessError == .adminKeyRequired, let limitedAddress,
                let until = adminAuthenticationLimiter.recordFailure(limitedAddress, now: now) {
                 auditLogger.warning(
@@ -104,7 +110,7 @@ extension PostServer {
         if let limitedAddress {
             adminAuthenticationLimiter.recordSuccess(limitedAddress)
         }
-        auditLogger.notice("\(action) by \(Self.auditDescription(granted: grant))")
+        auditLogger.notice("\(Self.auditDescription(granted: grant)): \(action)")
         return grant
     }
 
@@ -166,6 +172,15 @@ extension PostServer {
         return String(value.prefix(200)).debugDescription
     }
 
+    /// The ID of a key as the audit log shows it. Anything without the ID's `prefix` is left
+    /// out: it may be the key itself, given by mistake.
+    static func auditID(_ id: String?, prefix: String) -> String {
+        guard let id else {
+            return "-"
+        }
+        return id.lowercased().hasPrefix(prefix) ? auditValue(id) : "(not an ID)"
+    }
+
     /// A list from a caller as the audit log shows it, at most 20 values.
     static func auditList(_ values: [String]) -> String {
         let shown = values.prefix(20).map { auditValue($0) }
@@ -203,6 +218,7 @@ extension PostServer {
         // first key makes keys required for every other caller at once.
         let count = try primeAPIKeyScopes()
         logger.info("API key created for servers [\(record.allowedServerIDs.joined(separator: ", "))]; \(count) key(s) now.")
+        auditLogger.notice("API key \(APIKeyStore.keyID(forToken: record.token)) created.")
         return APIKeyInfo(record)
     }
 
@@ -253,7 +269,11 @@ extension PostServer {
 // MARK: - Credentials
 
 extension PostServer {
-    internal func credentialDefaultsNow(server: String, credentialProtocol: CredentialProtocol) throws -> CredentialDefaults {
+    /// - Parameter grant: Who asks. For a remote admin no password counts as known, since
+    ///   `setCredentialNow` fills none in for one.
+    internal func credentialDefaultsNow(
+        server: String, credentialProtocol: CredentialProtocol, grant: ManagementGrant
+    ) throws -> CredentialDefaults {
         let server = try Self.normalizedServerID(server)
         let fallback = try credentialFallback(server: server, credentialProtocol: credentialProtocol)
         return CredentialDefaults(
@@ -261,7 +281,7 @@ extension PostServer {
             port: fallback.port,
             username: fallback.username,
             security: fallback.security?.rawValue,
-            hasPassword: fallback.password?.isEmpty == false,
+            hasPassword: !grant.isRemote && fallback.password?.isEmpty == false,
             defaultPort: credentialProtocol.defaultPort)
     }
 

@@ -127,7 +127,12 @@ extension PostDaemon {
                 daemonLogger.warning("\(warning)")
             }
             if configuration.remoteAdmin {
-                Self.logRemoteAdmin(configuration: configuration, trustedProxies: trustedProxies, logger: daemonLogger)
+                daemonLogger.notice("\"remoteAdmin\" is set: every HTTP request needs an API key or admin key.")
+                daemonLogger.warning("""
+                    Management over HTTP stays refused: this version cannot see a request's peer address or \
+                    X-Forwarded-Proto yet (Cocoanetics/SwiftMCP#381), so it cannot tell HTTPS through a trusted \
+                    proxy from plain HTTP.
+                    """)
             }
             var transports: [any Transport] = []
 
@@ -241,29 +246,6 @@ extension PostDaemon {
 
         private static var daemonLogURL: URL {
             FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(daemonLogRelativePath)
-        }
-
-        /// What `remoteAdmin` does with these settings, and what keeps it from working.
-        private static func logRemoteAdmin(configuration: PostConfiguration, trustedProxies: [IPAddressRange], logger: Logger) {
-            let proxies = trustedProxies.map(\.description).joined(separator: ", ")
-            logger.notice("""
-                Remote admin is on: every HTTP request needs an API key or admin key, and an admin key may \
-                manage API keys and credentials over HTTPS through a trusted proxy (\(proxies.isEmpty ? "none" : proxies)).
-                """)
-            if configuration.httpPort == nil {
-                logger.warning("\"remoteAdmin\" is set, but without \"httpPort\" there is no HTTP port to manage the daemon over.")
-            }
-            if trustedProxies.isEmpty {
-                logger.warning("""
-                    "remoteAdmin" is set, but "trustedProxies" is empty: management over HTTP needs a TLS-terminating \
-                    proxy listed there and stays refused.
-                    """)
-            }
-            logger.warning("""
-                This version of the daemon cannot see an HTTP request's peer address or X-Forwarded-Proto yet \
-                (Cocoanetics/SwiftMCP#381), so it cannot tell HTTPS through a trusted proxy from plain HTTP and \
-                refuses management over HTTP.
-                """)
         }
     }
 

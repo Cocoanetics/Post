@@ -34,11 +34,15 @@ public final class AdminKeyStore: Sendable {
 
     public enum AdminKeyStoreError: Error, LocalizedError, Equatable {
         case notFound(String)
+        /// Not the form of an ID, perhaps the key itself, so it is not repeated.
+        case invalidID
 
         public var errorDescription: String? {
             switch self {
             case .notFound(let id):
                 return "No admin key with ID '\(id)'."
+            case .invalidID:
+                return "An admin key is named by its ID (admin-…), as `post admin-key list` shows it, not by the key itself."
             }
         }
     }
@@ -78,7 +82,10 @@ public final class AdminKeyStore: Sendable {
 
     public func delete(id: String) throws {
         let id = id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard Self.isAdminAccount(id), try store.delete(.apiKey, account: id) else {
+        guard Self.isAdminAccount(id) else {
+            throw AdminKeyStoreError.invalidID
+        }
+        guard try store.delete(.apiKey, account: id) else {
             throw AdminKeyStoreError.notFound(id)
         }
     }
