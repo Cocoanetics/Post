@@ -20,7 +20,8 @@ fall back if they never do. All are safe to re-run. `release-binaries.sh` and
 `release-linux.sh` leave a release that already has their archive alone, since
 a rebuild changes its sha256, and never replace an archive that another run
 uploaded while they were building; `FORCE=1` rebuilds and replaces it, after
-which `release-homebrew.sh` must run again.
+which `release-homebrew.sh` must run again. A debug tarball is the exception:
+as long as its tarball isn't on the release, a run [replaces it](#debug-info).
 
 To run one by hand, or to preview it without writing anything to GitHub:
 
@@ -133,6 +134,11 @@ tarball counts as done and is not built again, and a rebuild would be a
 different binary, so debug info that went missing could not be made up for. A
 run that stops between the two uploads leaves only the debug tarball; the next
 run builds again and replaces it.
+
+So don't run `release-linux.sh` for an architecture while the workflow's job for
+it is still uploading. Each run would replace the other's debug tarball, and the
+release could end up with one tarball and the debug info of the other build. The
+run whose tarball comes second fails and says so; `FORCE=1` then replaces both.
 
 ## Signing
 
