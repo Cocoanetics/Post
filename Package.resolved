@@ -1,5 +1,5 @@
 {
-  "originHash" : "e5d38f2715c805f36b7d769b93fc62df194a159ee991a96c9611d57ad66621e4",
+  "originHash" : "1257bcef14a12f9dc17ae59695ca9b267fe79bd55c40d2df5e5aef7ee2c8f940",
   "pins" : [
     {
       "identity" : "jsonfoundation",
@@ -256,8 +256,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/Cocoanetics/SwiftMCP",
       "state" : {
-        "revision" : "954fc0f9a987b03bbdc742a85b09d4ac2657470c",
-        "version" : "1.16.1"
+        "revision" : "ad75b2066e196718243f1cb41b9f47b4fcc0b5ed",
+        "version" : "1.18.0"
       }
     },
     {

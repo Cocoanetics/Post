@@ -35,7 +35,9 @@ let package = Package(
         // 1.16.0 adds UnixSocketTransport and the client's `.unix` config, over which
         // the CLI reaches the daemon on macOS and Linux (#77), and peer credentials on
         // the socket's sessions.
-        .package(url: "https://github.com/Cocoanetics/SwiftMCP", .upToNextMajor(from: "1.16.1")),
+        // 1.18.0 shows a tool the peer address and forwarded headers of its HTTP request,
+        // by which remote admin (#82) tells HTTPS through a trusted proxy from plain HTTP.
+        .package(url: "https://github.com/Cocoanetics/SwiftMCP", .upToNextMajor(from: "1.18.0")),
         // 1.9.2 makes IDLE teardown stick: before 1.9.1, disconnect() only
         // closed the dedicated IDLE connection's socket and the self-healing
         // cycle task re-dialed the server, leaking the session's private

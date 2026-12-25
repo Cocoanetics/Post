@@ -92,7 +92,7 @@ Each key is a **server ID** — a short name you'll use with `--server` in the C
 | `httpPort` | `Int` | — | Enable HTTP+SSE transport on this port (in addition to the socket and Bonjour) |
 | `socketPath` | `String` | see [Unix socket](#unix-socket-always-on) | Where the daemon's Unix socket lives; an absolute path or one starting with `~/` |
 | `adminGroup` | `String` or `Int` | — | A group (name or ID) whose members may manage API keys and credentials over the socket; the socket is then created `0660` with this group (see [Managing API keys and credentials](#managing-api-keys-and-credentials)) |
-| `remoteAdmin` | `Bool` | `false` | Require a valid key for every HTTP request, and prepare managing the daemon with an admin key over HTTPS, which this version does not accept yet (see [Remote admin](#remote-admin)) |
+| `remoteAdmin` | `Bool` | `false` | Require a valid key for every HTTP request, and let an admin key manage the daemon over HTTPS through a proxy in `trustedProxies` (see [Remote admin](#remote-admin)) |
 | `trustedProxies` | `[String]` | `[]` | IP addresses or CIDR ranges of the TLS-terminating reverse proxies in front of `httpPort` (see [Remote admin](#remote-admin)) |
 
 ## IMAP Connections
@@ -258,7 +258,8 @@ browser sign-in itself, and sends only the result.
 - **Only over the socket.** The management tools are accepted only over the daemon's Unix
   socket, where the kernel reports the caller's user and group. They are refused over
   TCP/Bonjour and HTTP (and for in-process callers), whatever API key is sent; an API key never
-  grants them, and they ignore any API key sent with them.
+  grants them, and they ignore any API key sent with them. The one exception, off by default, is
+  [remote admin](#remote-admin) with an admin key over HTTPS.
 - **Only for these callers.** Over the socket, the caller must be the daemon's own user, root,
   or, when `adminGroup` is set, a process whose effective group is that group.
 - **Socket checks.** The daemon refuses to start if the socket's folder is writable by group or
@@ -269,8 +270,8 @@ browser sign-in itself, and sends only the result.
 - **Audit log.** Every management call is logged, admitted or refused: who made it, from where,
   and what it did, never a password, token or key. With [`remoteAdmin`](#remote-admin), the HTTP
   port refuses a request without a valid key before it knows which tool was asked for. That is
-  logged too, without the tool: the first five a minute of each kind (no key, a wrong admin key,
-  another wrong key), and the rest as a number. On macOS the lines stay on disk:
+  logged too, with the client's address but without the tool: the first five a minute of each
+  kind (no key, a wrong admin key, another wrong key), and the rest as a number. On macOS the lines stay on disk:
   `log show --last 7d --predicate 'subsystem == "com.cocoanetics.Post" AND category == "Audit"'`.
   On Linux they go to stderr with the daemon's other output (`journalctl -u postd`), under
   `com.cocoanetics.Post.Audit`.
@@ -305,11 +306,6 @@ user (`sudo -u post -H post …`) in that case.
 
 ### Remote admin
 
-> **Not usable yet.** This version refuses every management call over HTTP. To accept one, the
-> daemon has to see that it came over HTTPS through your proxy, which the SwiftMCP release it is
-> built with does not show it ([SwiftMCP#381](https://github.com/Cocoanetics/SwiftMCP/issues/381)).
-> The settings and admin keys below can be set up already.
-
 Remote admin is for running Post as a server and managing its keys and logins from another
 machine. It is off by default: `httpPort` alone never exposes management.
 
@@ -325,10 +321,16 @@ machine. It is off by default: `httpPort` alone never exposes management.
   `trustedProxies` (IP addresses or CIDR ranges) provides it. The proxy must set
   `X-Forwarded-Proto` and `X-Forwarded-For` itself, not pass on what the client sent; in nginx,
   `proxy_set_header X-Forwarded-Proto $scheme;` and
-  `proxy_set_header X-Forwarded-For $remote_addr;`.
+  `proxy_set_header X-Forwarded-For $remote_addr;`. The daemon listens on the machine's host
+  name, not on every address, so point the proxy there (the log shows the URL at start), and list
+  the address the proxy connects *from*. On the same machine that can be its network address
+  rather than `127.0.0.1`; the audit log names it when a call is refused for want of HTTPS.
 - **Every HTTP request needs a key.** With `remoteAdmin` the HTTP port refuses a request without
-  a valid API key or admin key, even while no API key exists. This already applies. The socket
-  and TCP/Bonjour work as before.
+  a valid API key or admin key, even while no API key exists. The socket and TCP/Bonjour work as
+  before.
+- **Failed attempts lock a client out.** After five failed admin keys within five minutes, a
+  client's address cannot manage for 15 minutes, not even with a valid key. The lockout covers
+  management only; a scoped API key keeps working for mail.
 - **No secrets back out.** A remote admin's listing of API keys has their IDs but no tokens; a
   new key's token is returned once, when it is made. To store a login it must send the password:
   the daemon never fills in the one from `~/.post.json`, which would go to whatever host the

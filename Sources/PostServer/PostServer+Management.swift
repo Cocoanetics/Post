@@ -83,7 +83,7 @@ extension PostServer {
         if case .http(let request) = caller, managementAccess.remoteAdmin, !action.socketOnly,
            managementAccess.isHTTPS(request) {
             let address = managementAccess.clientAddress(of: request) ?? "unknown"
-            if let until = adminAuthenticationLimiter.lockedUntil(address, now: now) {
+            if let until = adminAuthenticationLimiter.withLock({ $0.lockedUntil(address, now: now) }) {
                 let seconds = max(1, Int(until.timeIntervalSince(now).rounded(.up)))
                 let error = ManagementAccessError.tooManyFailedAttempts(retryAfterSeconds: seconds)
                 auditLogger.warning("Refused \(auditDescription(refused: caller)): \(action): \(error.localizedDescription)")
@@ -98,14 +98,14 @@ extension PostServer {
         } catch {
             auditLogger.warning("Refused \(auditDescription(refused: caller)): \(action): \(error.localizedDescription)")
             if error as? ManagementAccessError == .adminKeyRequired, let limitedAddress,
-               let until = adminAuthenticationLimiter.recordFailure(limitedAddress, now: now) {
+               let until = adminAuthenticationLimiter.withLock({ $0.recordFailure(limitedAddress, now: now) }) {
                 auditLogger.warning(
                     "Admin key attempts from \(Self.auditValue(limitedAddress)) are refused until \(until) after repeated failures.")
             }
             throw error
         }
         if let limitedAddress {
-            adminAuthenticationLimiter.recordSuccess(limitedAddress)
+            adminAuthenticationLimiter.withLock { $0.recordSuccess(limitedAddress) }
         }
         auditLogger.notice("\(Self.auditDescription(granted: grant)): \(action)")
         return grant
@@ -123,10 +123,15 @@ extension PostServer {
             return .other
         }
         let token = await Self.currentAccessToken(session: session)
-        // No peer address and no forwarded headers: SwiftMCP does not show a request's to
-        // tools yet (Cocoanetics/SwiftMCP#381). Without them the policy cannot tell HTTPS
-        // through a trusted proxy from plain HTTP, so it refuses every call over HTTP.
-        return .http(RemoteManagementRequest(adminKey: token.flatMap(adminKey(forToken:)), presentedToken: token != nil))
+        // Of the HTTP request this call arrived in, not of its session: one session may send
+        // some requests through the proxy and others past it.
+        let context = RequestContext.current
+        return .http(RemoteManagementRequest(
+            peerAddress: context?.peerAddress,
+            forwardedProto: context?.httpHeader("X-Forwarded-Proto"),
+            forwardedFor: context?.httpHeader("X-Forwarded-For"),
+            adminKey: token.flatMap(adminKey(forToken:)),
+            presentedToken: token != nil))
     }
 
     /// The admin key `token` is, if it is one.

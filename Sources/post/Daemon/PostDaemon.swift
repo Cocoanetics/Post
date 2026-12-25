@@ -128,11 +128,12 @@ extension PostDaemon {
             }
             if configuration.remoteAdmin {
                 daemonLogger.notice("\"remoteAdmin\" is set: every HTTP request needs an API key or admin key.")
-                daemonLogger.warning("""
-                    Management over HTTP stays refused: this version cannot see a request's peer address or \
-                    X-Forwarded-Proto yet (Cocoanetics/SwiftMCP#381), so it cannot tell HTTPS through a trusted \
-                    proxy from plain HTTP.
-                    """)
+                if trustedProxies.isEmpty {
+                    daemonLogger.warning("""
+                        Management over HTTP stays refused: it needs HTTPS through a proxy listed in \
+                        "trustedProxies", which is empty.
+                        """)
+                }
             }
             var transports: [any Transport] = []
 
@@ -248,6 +249,12 @@ extension PostDaemon {
             let transport = HTTPSSETransport(server: server, host: host, port: port)
             if remoteAdmin {
                 transport.authorizationHandler = { token in server.authorizeHTTPRequest(token: token) }
+                // Called for every 401, with the request the handler above does not see. Post has
+                // no OAuth to point a client to, so it sends no challenge.
+                transport.bearerChallengeProvider = { request, _ in
+                    server.noteRefusedHTTPRequest(request)
+                    return nil
+                }
             }
             return transport
         }

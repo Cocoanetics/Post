@@ -10,6 +10,7 @@ import Logging
 import SwiftMCP
 import SwiftMail
 import SwiftTextHTML
+import Synchronization
 
 public enum PostServerError: Error, LocalizedError, Sendable {
     case invalidLimit(Int)
@@ -191,8 +192,9 @@ public actor PostServer {
     internal let adminKeyStore: AdminKeyStore
     /// The admin keys by the SHA-256 of the key, loaded with the API keys.
     internal var adminKeysByHash: [String: AdminKeyStore.AdminKeyRecord] = [:]
-    /// Failed admin key attempts per client address.
-    internal var adminAuthenticationLimiter = AdminAuthenticationLimiter()
+    /// Failed admin key attempts per client address, at the HTTP port and in the management
+    /// tools. Behind a lock, since the port refuses a request without awaiting the actor.
+    internal nonisolated let adminAuthenticationLimiter = Mutex(AdminAuthenticationLimiter())
     /// The keys an HTTP port that serves remote admin admits (see `authorizeHTTPRequest`).
     internal nonisolated let httpKeyGate: HTTPKeyGate
     private var scopedServerIDsByToken: [String: Set<String>] = [:]
@@ -292,16 +294,40 @@ public actor PostServer {
     /// a request without a valid API key or admin key is refused before any tool runs, even
     /// while no API key exists, when the other transports need none.
     ///
-    /// What it refuses goes to the audit log, without the tool the request asks for, which is
-    /// not read yet. The rate limit does not count it: the handler is given the token, not the
-    /// client's address (Cocoanetics/SwiftMCP#381).
+    /// It is given only the token; `noteRefusedHTTPRequest(_:)` then gets the whole request.
     public nonisolated func authorizeHTTPRequest(token: String?) -> HTTPSSETransport.AuthorizationResult {
         let token = Self.nonEmpty(token)
         if let token, httpKeyGate.admits(token) {
             return .authorized
         }
-        httpKeyGate.logRefusal(of: token)
         return .unauthorized(token == nil ? "An API key or admin key is required." : "Invalid API key or admin key.")
+    }
+
+    /// Notes a request the HTTP port answered with 401 while it serves remote admin (#82): in
+    /// the audit log, without the tool it asks for, and, if it tried an admin key, as a failed
+    /// attempt of its client, which counts with those the management tools refuse.
+    public nonisolated func noteRefusedHTTPRequest(_ request: HTTPRouteRequest<Data?>) {
+        let token = Self.nonEmpty(request.bearerToken)
+        if let token, httpKeyGate.admits(token) {
+            // A valid key, but not the one its session was opened with.
+            return
+        }
+        let address = managementAccess.clientAddress(of: RemoteManagementRequest(
+            peerAddress: request.peerAddress,
+            forwardedProto: request.header("X-Forwarded-Proto"),
+            forwardedFor: request.header("X-Forwarded-For")))
+        httpKeyGate.logRefusal(of: token, from: address)
+
+        guard let address, let token, token.hasPrefix(AdminKeyStore.keyPrefix) else {
+            return
+        }
+        let now = Date()
+        let locksOut = adminAuthenticationLimiter.withLock { limiter in
+            limiter.lockedUntil(address, now: now) == nil && limiter.recordFailure(address, now: now) != nil
+        }
+        if locksOut {
+            httpKeyGate.logLockout(of: address)
+        }
     }
 
     /// Starts configured IMAP IDLE watches (dedicated connections via SwiftMail) for servers
