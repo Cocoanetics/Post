@@ -4,6 +4,9 @@ import Darwin
 import Glibc
 #endif
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 import Logging
 import SwiftMCP
 import XCTest
@@ -115,9 +118,10 @@ final class RemoteAdminTests: XCTestCase {
     /// A client that sends its key only in the `Authorization` header, as MCP clients other
     /// than SwiftMCP's do.
     private func bearerClient(
-        _ url: URL, key: String, era: MCPClientEraPreference
+        _ url: URL, key: String, era: MCPClientEraPreference, headers: [String: String] = [:]
     ) async throws -> (MCPServerProxy, PostProxy) {
-        let proxy = MCPServerProxy(config: .sse(config: MCPServerSseConfig(url: url, headers: ["Authorization": "Bearer \(key)"])))
+        let headers = headers.merging(["Authorization": "Bearer \(key)"]) { _, authorization in authorization }
+        let proxy = MCPServerProxy(config: .sse(config: MCPServerSseConfig(url: url, headers: headers)))
         await proxy.setEraPreference(era)
         try await proxy.connect()
         return (proxy, PostProxy(proxy: proxy))
@@ -557,6 +561,159 @@ final class RemoteAdminTests: XCTestCase {
         XCTAssertEqual(server.authorizeHTTPRequest(token: admin.key).isAuthorized, false)
     }
 
+    /// The headers a TLS-terminating proxy adds to a request it forwards.
+    private func forwarded(proto: String = "https", client: String) -> [String: String] {
+        ["X-Forwarded-Proto": proto, "X-Forwarded-For": client]
+    }
+
+    /// The daemon's real HTTP port, called from 127.0.0.1 as by a proxy there: what the policy
+    /// decides on is read from the request, not made up by the test.
+    func testAnAdminKeyManagesThroughATrustedProxyThatReportsHTTPS() async throws {
+        for era in [MCPClientEraPreference.legacy, .modern] {
+            let secrets = InMemorySecretStore()
+            let log = CapturedLog()
+            let admin = try AdminKeyStore(store: secrets).create(label: "laptop")
+            let server = try await makeServer(secrets: secrets, policy: try policy(proxies: ["127.0.0.1"]), audit: log)
+            let url = try await startHTTP(for: server, gated: true)
+            // The first entry is the client's own claim; the proxy added the last.
+            let (proxy, client) = try await bearerClient(
+                url, key: admin.key, era: era, headers: forwarded(client: "198.51.100.1, 203.0.113.7"))
+
+            let created = try await client.createAPIKey(servers: ["work"], scopes: ["imap"])
+            let token = try XCTUnwrap(created.token, "a new key's token is shown once")
+            let listed = try await client.listAPIKeys()
+            XCTAssertEqual(listed.map(\.id), [created.id])
+            XCTAssertEqual(listed.map(\.token), [nil], "and never again")
+            _ = try await client.setCredential(
+                server: "work", credentialProtocol: .imap, host: "imap.new.invalid", port: 993, username: "me",
+                password: "given-password", security: nil)
+            XCTAssertEqual(try CredentialStore(store: secrets).fullCredentials(forLabel: "work")?.password, "given-password")
+            let logins = String(decoding: try JSONEncoder().encode(await client.listCredentials(credentialProtocol: nil)), as: UTF8.self)
+            XCTAssertTrue(logins.contains("imap.new.invalid"), logins)
+            XCTAssertFalse(logins.contains("given-password") || logins.contains("secret"), logins)
+            _ = try await client.deleteCredential(server: "work", credentialProtocol: .imap)
+            XCTAssertTrue(try CredentialStore(store: secrets).list().isEmpty)
+            _ = try await client.deleteAPIKey(token: nil, id: created.id)
+            XCTAssertTrue(try APIKeyStore(store: secrets).listKeys().isEmpty)
+
+            // Still only over the socket.
+            await assertThrows(try await client.createAdminKey(label: nil), containing: "only available over the daemon's socket")
+            await assertThrows(try await client.importCredentials(server: nil, keepConfig: true), containing: "only available over the daemon's socket")
+
+            let caller = "admin key \(admin.record.id) (\"laptop\") from \"203.0.113.7\" over HTTPS: "
+            for tool in ["createAPIKey", "listAPIKeys", "setCredential", "listCredentials", "deleteCredential", "deleteAPIKey"] {
+                XCTAssertTrue(log.entries.contains { $0.message.hasPrefix(caller + tool) }, "\(tool) is not in the audit log")
+            }
+            for secret in [admin.key, token, "given-password"] {
+                XCTAssertFalse(log.entries.contains { $0.message.contains(secret) }, "the audit log contains \(secret)")
+            }
+
+            // A deleted admin key is refused at once, on the open connection too.
+            try AdminKeyStore(store: secrets).delete(id: admin.record.id)
+            _ = try await server.primeAPIKeyScopes()
+            await assertThrows(try await client.listCredentials(credentialProtocol: nil), containing: era == .legacy ? "needs an admin key" : "401")
+            await proxy.disconnect()
+        }
+    }
+
+    func testAnAdminKeyIsRefusedOverTheHTTPPortWithoutHTTPSThroughATrustedProxy() async throws {
+        // What the proxies are, whether remote admin is on, what the request says, and the refusal.
+        let cases: [(proxies: [String], remoteAdmin: Bool, proto: String, refusal: String)] = [
+            (["127.0.0.1"], true, "http", "needs HTTPS"),
+            (["127.0.0.1"], true, "https, http", "needs HTTPS"),
+            (["10.0.0.0/8"], true, "https", "needs HTTPS"),
+            ([], true, "https", "needs HTTPS"),
+            (["127.0.0.1"], false, "https", "over HTTP is off"),
+        ]
+        for (proxies, remoteAdmin, proto, refusal) in cases {
+            let secrets = InMemorySecretStore()
+            let admin = try AdminKeyStore(store: secrets).create(label: nil)
+            let server = try await makeServer(secrets: secrets, policy: try policy(remoteAdmin: remoteAdmin, proxies: proxies))
+            let url = try await startHTTP(for: server, gated: remoteAdmin)
+            let (proxy, client) = try await bearerClient(
+                url, key: admin.key, era: .legacy, headers: forwarded(proto: proto, client: "203.0.113.7"))
+            await callEveryManagementTool(client, refusedWith: refusal)
+            await proxy.disconnect()
+            XCTAssertTrue(try APIKeyStore(store: secrets).listKeys().isEmpty, "nothing changed")
+            XCTAssertTrue(try CredentialStore(store: secrets).list().isEmpty, "nothing was stored")
+        }
+    }
+
+    func testAnAPIKeyIsRefusedForEveryManagementToolOverHTTPS() async throws {
+        let secrets = InMemorySecretStore()
+        let keys = APIKeyStore(store: secrets)
+        let admin = try AdminKeyStore(store: secrets).create(label: nil)
+        let tokens = [
+            try keys.createKey(allowedServerIDs: ["work", "home"]).token,
+            try keys.createKey(allowedServerIDs: ["work"], scopes: ["imap", "smtp"]).token,
+        ]
+        let server = try await makeServer(secrets: secrets, policy: try policy(proxies: ["127.0.0.1"]))
+        let url = try await startHTTP(for: server, gated: true)
+        for (number, token) in tokens.enumerated() {
+            let headers = forwarded(client: "203.0.113.\(number)")
+            let (proxy, client) = try await bearerClient(url, key: token, era: .legacy, headers: headers)
+            // The first five say that an admin key is needed, the rest that there were too many.
+            await callEveryManagementTool(client, refusedWith: "admin key")
+            let servers = try await client.listServers()
+            XCTAssertFalse(servers.isEmpty, "the lockout is for management only")
+            await proxy.disconnect()
+
+            // The real address is locked out, a valid admin key included.
+            let (locked, lockedClient) = try await bearerClient(url, key: admin.key, era: .legacy, headers: headers)
+            await assertThrows(try await lockedClient.listAPIKeys(), containing: "Too many failed admin key attempts")
+            await locked.disconnect()
+        }
+        XCTAssertEqual(Set(try keys.listKeys().map(\.token)), Set(tokens), "nothing changed")
+        XCTAssertTrue(try CredentialStore(store: secrets).list().isEmpty, "nothing was stored")
+    }
+
+    /// A wrong admin key never gets as far as a management tool: the port refuses it.
+    func testWrongAdminKeysAtTheHTTPPortLockTheirAddressOut() async throws {
+        let secrets = InMemorySecretStore()
+        let log = CapturedLog()
+        let admin = try AdminKeyStore(store: secrets).create(label: nil)
+        let server = try await makeServer(secrets: secrets, policy: try policy(proxies: ["127.0.0.1"]), audit: log)
+        let url = try await startHTTP(for: server, gated: true)
+
+        // Raw requests, so that each is one attempt. Neither a wrong API key nor none counts.
+        func attempt(_ token: String?, from address: String) async throws {
+            var request = URLRequest(url: url)
+            request.httpMethod = "POST"
+            request.httpBody = Data(#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#.utf8)
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.setValue("application/json, text/event-stream", forHTTPHeaderField: "Accept")
+            for (name, value) in forwarded(client: address) {
+                request.setValue(value, forHTTPHeaderField: name)
+            }
+            if let token {
+                request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            }
+            let (_, response) = try await URLSession.shared.data(for: request)
+            XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 401)
+        }
+        for number in 0..<12 {
+            try await attempt("post-admin-\(number)", from: "203.0.113.7")
+        }
+        for _ in 0..<6 {
+            try await attempt("no-admin-key", from: "203.0.113.8")
+            try await attempt(nil, from: "203.0.113.8")
+        }
+
+        let (locked, lockedClient) = try await bearerClient(
+            url, key: admin.key, era: .legacy, headers: forwarded(client: "203.0.113.7"))
+        await assertThrows(try await lockedClient.listCredentials(credentialProtocol: nil), containing: "Too many failed admin key attempts")
+        await locked.disconnect()
+        let (other, otherClient) = try await bearerClient(
+            url, key: admin.key, era: .legacy, headers: forwarded(client: "203.0.113.8"))
+        _ = try await otherClient.listCredentials(credentialProtocol: nil)
+        await other.disconnect()
+
+        let lines = log.entries.map(\.message)
+        XCTAssertTrue(lines.contains(#"Refused over HTTP from "203.0.113.7" with an admin key that is not valid."#), "\(lines)")
+        XCTAssertEqual(lines.filter { $0.hasPrefix("Admin key attempts from ") }.count, 1, "one line for one lockout: \(lines)")
+        XCTAssertFalse(lines.contains { $0.contains("post-admin-") }, "\(lines)")
+    }
+
     func testARevokedKeyGetsNoMailAccessOverTheHTTPPort() async throws {
         let secrets = InMemorySecretStore()
         let admin = try AdminKeyStore(store: secrets).create(label: nil)
@@ -651,7 +808,7 @@ final class RemoteAdminTests: XCTestCase {
                 "\(tool) is not in the audit log")
         }
 
-        // A refused call names its tool too. It says no more of its address than is known.
+        // A refused call names its tool too, and the address it came from.
         let url = try await startHTTP(for: server, gated: false)
         let (proxy, client) = try await httpClient(url, token: "bearer-of-a-stranger")
         await callEveryManagementTool(client, refusedWith: "over HTTP is off")
@@ -660,7 +817,7 @@ final class RemoteAdminTests: XCTestCase {
         XCTAssertEqual(refused.count, 8)
         for entry in refused {
             XCTAssertEqual(entry.level, .warning)
-            XCTAssertTrue(entry.message.hasPrefix("Refused over HTTP from \"an unknown address\" with a token that is no admin key: "), entry.message)
+            XCTAssertTrue(entry.message.hasPrefix("Refused over HTTP from \"127.0.0.1\" with a token that is no admin key: "), entry.message)
         }
         forbidden.append("bearer-of-a-stranger")
 
@@ -766,7 +923,7 @@ final class RemoteAdminTests: XCTestCase {
             XCTAssertFalse(entries.isEmpty, "nothing logged for a request \(expected)")
             for entry in entries {
                 XCTAssertEqual(entry.level, .warning)
-                XCTAssertTrue(entry.message.hasPrefix("Refused over HTTP from \"an unknown address\" \(expected)"), entry.message)
+                XCTAssertTrue(entry.message.hasPrefix("Refused over HTTP from \"127.0.0.1\" \(expected)"), entry.message)
                 XCTAssertFalse(entry.message.contains(token ?? "post-admin-"), entry.message)
             }
         }
@@ -796,6 +953,20 @@ final class RemoteAdminTests: XCTestCase {
             #"Refused over HTTP from "an unknown address" with an admin key that is not valid, 995 more times."#)
         gate.logRefusal(of: "post-admin-again")
         XCTAssertEqual(log.entries.count, HTTPKeyGate.linesPerWindow + 3)
+        gate.endWindow()
+
+        // The count names the address if all came from one, and a flood of lockouts is bounded too.
+        for _ in 0..<7 {
+            gate.logRefusal(of: "stranger", from: "203.0.113.7")
+        }
+        for number in 0..<7 {
+            gate.logLockout(of: "203.0.113.\(number)")
+        }
+        gate.endWindow()
+        XCTAssertEqual(log.entries.suffix(2).map(\.message), [
+            #"Refused over HTTP from "203.0.113.7" with a key that is not valid, 2 more times."#,
+            "Admin key attempts from several addresses are refused for a while after repeated failures, 2 more times.",
+        ])
 
         // The window ends on its own.
         let timed = CapturedLog()
