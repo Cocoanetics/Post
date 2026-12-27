@@ -30,6 +30,10 @@ extension PostProxy {
         let path = context.directory + (context.directory == "/" ? "" : "/") + URL(fileURLWithPath: requestedPath).lastPathComponent
         defer { withExtendedLifetime(context) {} }
         try beforeConnect(path)
+        // Revalidate at the actual connector boundary. The guarantee still comes from
+        // excluding untrusted writers, not from these repeated checks or a peer probe.
+        let connectingContext = try DaemonSocket.validatedEndpoint(at: path, socketOwner: settings.socketOwner)
+        defer { withExtendedLifetime(connectingContext) {} }
 
         let proxy = MCPServerProxy(config: DaemonEndpoint.unixSocket(path: path).serverConfig)
         do {

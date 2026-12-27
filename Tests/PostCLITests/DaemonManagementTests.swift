@@ -628,3 +628,24 @@ extension DaemonManagementTests {
         }
     }
 }
+
+
+extension DaemonManagementTests {
+    func testEndpointReplacementImmediatelyBeforeProductionConnect() async throws {
+        for pin in [nil, String(geteuid())] as [String?] {
+            let directory = try makeShortTemporaryFolder()
+            let path = directory + "/s"
+            let listener = try SocketConnectionProbe(path: path)
+            let file = URL(fileURLWithPath: directory + "/client.json")
+            try JSONEncoder().encode(ClientSocketSettingsForTest(socketPath: path, socketOwner: pin)).write(to: file)
+            do {
+                _ = try await PostProxy.withManagementClient(configurationFile: file, beforeConnect: { _ in
+                    XCTAssertEqual(unlink(path), 0)
+                    XCTAssertEqual(symlink("/dev/null", path), 0)
+                }) { client in try await client.listAPIKeys() }
+                XCTFail("replaced endpoint")
+            } catch { XCTAssertTrue(error is DaemonSocketError, "\(error)") }
+            XCTAssertFalse(try listener.receivedConnection())
+        }
+    }
+}

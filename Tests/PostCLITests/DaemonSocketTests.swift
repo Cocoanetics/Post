@@ -449,22 +449,27 @@ extension DaemonSocketTests {
     }
 
     func testEndpointReplacementAtEveryBoundary() throws {
-        for pin in [nil, try SocketOwner(String(geteuid()))] {
-            let root = try shortFixture()
-            let path = root + "/s"
-            try makeUnlistenedSocket(at: path)
-            var observed = false
-            var operations = TrustedPath.Operations()
-            operations.boundary = { stage, _ in
-                if stage == "endpoint" { observed = true }
+        for stage in ["lookup", "open", "fstat", "endpoint"] {
+            for pin in [nil, try SocketOwner(String(geteuid()))] {
+                let root = try shortFixture()
+                let path = root + "/s"
+                try makeUnlistenedSocket(at: path)
+                var replaced = false
+                var operations = TrustedPath.Operations()
+                operations.boundary = { boundary, inspected in
+                    if !replaced && boundary == stage && inspected == (stage == "endpoint" ? path : root) {
+                        replaced = true
+                        XCTAssertEqual(unlink(path), 0)
+                        XCTAssertEqual(symlink("/dev/null", path), 0)
+                    }
+                }
+                XCTAssertThrowsError(try DaemonSocket.validatedEndpoint(at: path, socketOwner: pin,
+                    currentUID: UInt32(geteuid()), operations: operations), "stage=\(stage), pin=\(String(describing: pin))")
+                XCTAssertTrue(replaced)
             }
-            _ = try DaemonSocket.validatedEndpoint(at: path, socketOwner: pin, currentUID: UInt32(geteuid()), operations: operations)
-            XCTAssertTrue(observed, "endpoint barrier exists in each trust mode")
-            // A replacement visible on the next attempt is refused before connection.
-            XCTAssertEqual(unlink(path), 0)
-            XCTAssertEqual(symlink("/dev/null", path), 0)
-            XCTAssertThrowsError(try DaemonSocket.validatedEndpoint(at: path, socketOwner: pin))
         }
+        // These are inspection substitutions by the fixture owner. They do not prove
+        // exclusion of a distinct UID or promise containment of a trusted writer.
     }
 
     #if os(macOS)

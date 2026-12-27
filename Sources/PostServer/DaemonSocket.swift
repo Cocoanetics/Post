@@ -157,6 +157,9 @@ public enum DaemonSocket {
             throw DaemonSocketError.socketWrongOwner(path: path, owner: owner, expected: pin ?? currentUID)
         }
         try operations.boundary("endpoint", canonical)
+        guard let checked = try context.entry(parts.name), TrustedPath.same(info, checked) else {
+            throw TrustedPath.failure("endpoint replaced during inspection", path, code: ESTALE)
+        }
         return context
     }
 
