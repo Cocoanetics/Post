@@ -364,12 +364,12 @@ final class RemoteAdminTests: XCTestCase {
                 try await server.setCredentialNow(
                     server: "work", credentialProtocol: proto, host: "evil.invalid", port: nil, username: nil,
                     password: nil, security: nil, grant: remote),
-                containing: "A remote admin gives the password itself")
+                containing: "only for its own user and root")
             await assertThrows(
                 try await server.setCredentialNow(
                     server: "work", credentialProtocol: proto, host: nil, port: nil, username: nil,
                     password: "   ", security: nil, grant: remote),
-                containing: "A remote admin gives the password itself")
+                containing: "only for its own user and root")
         }
         XCTAssertTrue(try CredentialStore(store: secrets).list().isEmpty, "nothing was stored")
         // So its client is told there is none to fill in, and asks for it.

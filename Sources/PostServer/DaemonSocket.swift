@@ -58,12 +58,20 @@ public enum DaemonSocket {
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
         usesXDGRuntimeDirectory: Bool = DaemonSocket.usesXDGRuntimeDirectory
     ) throws -> String {
+        for value in [configuredPath].compactMap({ $0 }) {
+            guard !value.utf8.contains(0), !value.split(separator: "/").contains("..") else {
+                throw DaemonSocketError.relativePath(path: value)
+            }
+        }
         let path: String
         if let configured = configuredPath?.trimmingCharacters(in: .whitespacesAndNewlines), !configured.isEmpty {
             path = try expand(configured, homeDirectory: homeDirectory)
         } else if usesXDGRuntimeDirectory,
                   let runtime = environment["XDG_RUNTIME_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines),
                   runtime.hasPrefix("/") {
+            guard !runtime.utf8.contains(0), !runtime.split(separator: "/").contains("..") else {
+                throw DaemonSocketError.relativePath(path: runtime)
+            }
             path = URL(fileURLWithPath: runtime, isDirectory: true)
                 .appendingPathComponent("post", isDirectory: true)
                 .appendingPathComponent(fileName)
@@ -75,6 +83,7 @@ public enum DaemonSocket {
                 .path
         }
 
+        _ = try splitPath(path)
         try validateLength(path)
         return path
     }
@@ -95,76 +104,64 @@ public enum DaemonSocket {
         }
     }
 
-    /// Creates the socket's parent folder, readable only by its owner (`0700`), if it
-    /// does not exist. An existing folder is left as it is: a system service's
-    /// `RuntimeDirectory=` is set up by systemd.
-    public static func prepareDirectory(forSocketAt path: String) throws {
-        let directory = URL(fileURLWithPath: path).deletingLastPathComponent()
-        var isDirectory: ObjCBool = false
-        if FileManager.default.fileExists(atPath: directory.path, isDirectory: &isDirectory) {
-            guard isDirectory.boolValue else {
-                throw DaemonSocketError.notADirectory(path: directory.path)
-            }
-            return
-        }
-        do {
-            try FileManager.default.createDirectory(
-                at: directory,
-                withIntermediateDirectories: true,
-                attributes: [.posixPermissions: 0o700]
-            )
-        } catch {
-            throw DaemonSocketError.cannotCreateDirectory(path: directory.path, reason: error.localizedDescription)
-        }
+    /// Creates missing components with explicit owner-only or group-search modes,
+    /// independent of umask. Existing paths are validated without mutation.
+    public static func prepareDirectory(forSocketAt path: String, groupID: UInt32? = nil) throws {
+        _ = try trustedDirectory(for: path, groupID: groupID, create: true)
     }
 
-    /// Refuses a socket folder that lets someone other than the daemon's user or root put
-    /// a file there: one writable by group or others (a sticky bit does not excuse it, since
-    /// another user could still create the socket before the daemon does), or one owned by
-    /// another user. Passwords travel over the socket, so the daemon checks this before it
-    /// listens. The default folders, created `0700`, pass.
-    ///
-    /// - Parameter ownerUID: The daemon's effective user ID.
     public static func validateDirectory(forSocketAt path: String, ownerUID: UInt32 = UInt32(geteuid())) throws {
-        let directory = URL(fileURLWithPath: path).deletingLastPathComponent().path
-        var info = stat()
-        guard stat(directory, &info) == 0 else {
-            throw DaemonSocketError.cannotInspect(path: directory, reason: String(cString: strerror(errno)))
-        }
-        guard (info.st_mode & S_IFMT) == S_IFDIR else {
-            throw DaemonSocketError.notADirectory(path: directory)
-        }
-        let owner = UInt32(info.st_uid)
-        guard owner == ownerUID || owner == 0 else {
-            throw DaemonSocketError.directoryWrongOwner(path: directory, owner: owner, expected: ownerUID)
-        }
-        let mode = UInt32(info.st_mode) & 0o7777
-        guard mode & 0o022 == 0 else {
-            throw DaemonSocketError.directoryWritableByOthers(path: directory, mode: mode)
-        }
+        _ = try trustedDirectory(for: path, ownerUID: ownerUID)
     }
 
-    /// Refuses to talk to a socket that may have been planted: the file at `path` must be a
-    /// socket owned by the current user or root (checked with `lstat`, so a symbolic link is
-    /// refused too). The CLI checks this before it sends a password or manages API keys.
-    ///
-    /// - Parameter currentUID: The calling process's effective user ID.
-    public static func verifySocketOwner(at path: String, currentUID: UInt32 = UInt32(geteuid())) throws {
-        var info = stat()
-        guard lstat(path, &info) == 0 else {
-            let code = errno
-            if code == ENOENT {
-                throw DaemonSocketError.socketMissing(path: path)
-            }
-            throw DaemonSocketError.cannotInspect(path: path, reason: String(cString: strerror(code)))
+    static func trustedDirectory(
+        for path: String, ownerUID: UInt32 = UInt32(geteuid()), groupID: UInt32? = nil,
+        create: Bool = false, operations: TrustedPath.Operations = .init()
+    ) throws -> TrustedPath {
+        let parts = try splitPath(path)
+        return try TrustedPath.walk(parts.directory, owners: [0, ownerUID], expectedUID: ownerUID,
+                                    group: groupID, create: create, operations: operations)
+    }
+
+    static func splitPath(_ path: String) throws -> (directory: String, name: String) {
+        guard path.hasPrefix("/"), !path.utf8.contains(0), !path.split(separator: "/").contains(".."),
+              !path.hasSuffix("/"), let slash = path.lastIndex(of: "/") else {
+            throw DaemonSocketError.relativePath(path: path)
         }
-        guard (info.st_mode & S_IFMT) == S_IFSOCK else {
-            throw DaemonSocketError.notASocket(path: path)
-        }
+        return (slash == path.startIndex ? "/" : String(path[..<slash]), String(path[path.index(after: slash)...]))
+    }
+
+    /// The caller must retain this context until SwiftMCP finishes connecting.
+    public static func validatedEndpoint(
+        at path: String, socketOwner: SocketOwner? = nil, currentUID: UInt32 = UInt32(geteuid())
+    ) throws -> TrustedPath {
+        try validatedEndpoint(at: path, socketOwner: socketOwner, currentUID: currentUID, operations: .init())
+    }
+
+    static func validatedEndpoint(
+        at path: String, socketOwner: SocketOwner?, currentUID: UInt32, operations: TrustedPath.Operations
+    ) throws -> TrustedPath {
+        try validateLength(path)
+        let parts = try splitPath(path)
+        let pin = try socketOwner?.uid()
+        let owners: Set<UInt32> = [0, currentUID, pin ?? currentUID]
+        let first = try TrustedPath.walk(parts.directory, owners: owners, expectedUID: currentUID, operations: operations)
+        let canonical = first.directory + (first.directory == "/" ? "" : "/") + parts.name
+        try validateLength(canonical)
+        // Rewalk the canonical path that the dependency will actually use.
+        let context = try TrustedPath.walk(first.directory, owners: owners, expectedUID: currentUID, operations: operations)
+        guard let info = try context.entry(parts.name) else { throw DaemonSocketError.socketMissing(path: path) }
+        guard info.st_mode & S_IFMT == S_IFSOCK else { throw DaemonSocketError.notASocket(path: path) }
         let owner = UInt32(info.st_uid)
-        guard owner == currentUID || owner == 0 else {
-            throw DaemonSocketError.socketWrongOwner(path: path, owner: owner, expected: currentUID)
+        guard pin.map({ owner == $0 }) ?? (owner == 0 || owner == currentUID) else {
+            throw DaemonSocketError.socketWrongOwner(path: path, owner: owner, expected: pin ?? currentUID)
         }
+        try operations.boundary("endpoint", canonical)
+        return context
+    }
+
+    public static func verifySocketOwner(at path: String, currentUID: UInt32 = UInt32(geteuid())) throws {
+        _ = try validatedEndpoint(at: path, currentUID: currentUID)
     }
 
     private static func expand(_ path: String, homeDirectory: URL) throws -> String {
@@ -217,7 +214,7 @@ public enum DaemonSocketError: Error, LocalizedError, Equatable, Sendable {
         case .directoryWrongOwner(let path, let owner, let expected):
             return """
                 Refusing to listen in \(path): it belongs to user \(owner), not to the daemon's user (\(expected)) or root. \
-                Set "socketPath" in ~/.post.json to a folder of your own.
+                Set "socketPath" in ~/.post.json to a folder of your own. A client trusting a service account must set "socketOwner".
                 """
         case .socketMissing(let path):
             return """
@@ -228,9 +225,48 @@ public enum DaemonSocketError: Error, LocalizedError, Equatable, Sendable {
             return "Refusing to use \(path): it is not a socket (symbolic links are not followed)."
         case .socketWrongOwner(let path, let owner, let expected):
             return """
-                Refusing to use the daemon socket \(path): it belongs to user \(owner), not to you (\(expected)) or root, \
-                so it may not be your daemon. Nothing was sent.
+                Refusing to use the daemon socket \(path): owner UID \(owner) does not match expected daemon ownership (\(expected)). \
+                Set client-only "socketOwner" for a trusted service account. Nothing was sent.
                 """
+        }
+    }
+}
+
+extension DaemonSocket {
+    /// Immutable validation of preexisting paths, also used by the production startup helper.
+    public static func prepareStartup(at path: String, groupID: UInt32?) throws -> TrustedPath {
+        let prepared = try trustedDirectory(for: path, groupID: groupID, create: true)
+        let canonical = prepared.directory + (prepared.directory == "/" ? "" : "/") + (try splitPath(path).name)
+        try validateLength(canonical)
+        let context = try trustedDirectory(for: canonical, groupID: groupID)
+        var before = stat()
+        var after = stat()
+        guard fstat(prepared.descriptor, &before) == 0, fstat(context.descriptor, &after) == 0,
+              TrustedPath.same(before, after) else {
+            throw TrustedPath.failure("startup directory replaced", path, code: ESTALE)
+        }
+        let name = try splitPath(path).name
+        if let info = try context.entry(name) {
+            guard info.st_mode & S_IFMT == S_IFSOCK else { throw DaemonSocketError.notASocket(path: path) }
+            guard info.st_uid == geteuid() else {
+                throw DaemonSocketError.socketWrongOwner(path: path, owner: UInt32(info.st_uid), expected: UInt32(geteuid()))
+            }
+        }
+        return context
+    }
+
+    public static func validateStartedEndpoint(at path: String, context: TrustedPath, groupID: UInt32?) throws {
+        let name = try splitPath(path).name
+        // Check the route that the transport used as well as the held directory.
+        let fresh = try trustedDirectory(for: path, groupID: groupID)
+        var heldInfo = stat()
+        var freshInfo = stat()
+        guard fstat(context.descriptor, &heldInfo) == 0, fstat(fresh.descriptor, &freshInfo) == 0,
+              TrustedPath.same(heldInfo, freshInfo), let info = try context.entry(name),
+              info.st_mode & S_IFMT == S_IFSOCK, info.st_uid == geteuid(),
+              groupID.map({ info.st_gid == $0 }) ?? true,
+              info.st_mode & 0o7777 == (groupID == nil ? 0o600 : 0o660) else {
+            throw TrustedPath.failure("post-start endpoint ownership/type/mode", path, code: EPERM)
         }
     }
 }

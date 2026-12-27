@@ -79,9 +79,10 @@ final class AttachmentPathAccessTests: XCTestCase {
     func testOwnerRootAndEffectiveGroupPolicy() throws {
         let policy = ManagementAccessPolicy(ownerUID: 1001, adminGroupID: 2001, remoteAdmin: true)
         for peer in [PeerCredentials(uid: 1001, gid: 99, pid: nil),
-                     PeerCredentials(uid: 0, gid: 99, pid: nil), PeerCredentials(uid: 99, gid: 2001, pid: nil)] {
+                     PeerCredentials(uid: 0, gid: 99, pid: nil)] {
             XCTAssertNoThrow(try PostServer.authorizeAttachmentPaths(peer: peer, policy: policy))
         }
+        XCTAssertThrowsError(try PostServer.authorizeAttachmentPaths(peer: .init(uid: 99, gid: 2001, pid: nil), policy: policy))
         XCTAssertThrowsError(try PostServer.authorizeAttachmentPaths(peer: nil, policy: policy))
         XCTAssertThrowsError(try PostServer.authorizeAttachmentPaths(peer: .init(uid: 99, gid: 99, pid: nil), policy: policy))
     }
@@ -115,7 +116,7 @@ final class AttachmentPathAccessTests: XCTestCase {
             try await socket.start()
             addTeardownBlock { try? await socket.stop() }
             let client = try await connect(.unix(config: MCPServerUnixConfig(path: socket.path)))
-            if admitted || geteuid() == 0 {
+            if geteuid() == 0 {
                 _ = try await draft(client, attachments: try paths()[0])
                 XCTAssertEqual(capture.drafts.withLock { $0.count }, 1)
             } else {

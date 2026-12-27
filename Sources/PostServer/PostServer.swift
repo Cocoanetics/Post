@@ -202,7 +202,7 @@ public actor PostServer {
     }
 
     internal static func authorizeAttachmentPaths(peer: PeerCredentials?, policy: ManagementAccessPolicy) throws {
-        guard let peer, policy.allows(peer) else {
+        guard let peer, policy.isDaemonUser(peer) else {
             throw PostServerError.attachmentPathsRequireSocket
         }
     }
@@ -488,9 +488,9 @@ public actor PostServer {
     }
 
     /// What is already known for a server's IMAP or SMTP login (host, port, username, security, and
-    /// whether ~/.post.json has a password to fill in, which it never does for a remote admin), so a
-    /// client asks only for the rest. Returns no secret. Management tool: over the daemon's Unix
-    /// socket, or for an admin key over HTTPS.
+    /// whether the daemon would fill in the password from ~/.post.json, as it does only for its own
+    /// user and root), so a client asks only for the rest. Returns no secret. Management tool: over
+    /// the daemon's Unix socket, or for an admin key over HTTPS.
     /// - Parameter server: Server ID
     /// - Parameter credentialProtocol: Which login: imap or smtp
     @MCPTool
@@ -502,14 +502,14 @@ public actor PostServer {
 
     /// Stores a server's IMAP or SMTP password login in the daemon's secret store, replacing the
     /// previous one; the next connection uses it. Missing values come from ~/.post.json and, for
-    /// SMTP, the stored IMAP login; a remote admin always gives the password. Management tool: over
-    /// the daemon's Unix socket, or for an admin key over HTTPS.
+    /// SMTP, the stored IMAP login; the password only for the daemon's own user and root.
+    /// Management tool: over the daemon's Unix socket, or for an admin key over HTTPS.
     /// - Parameter server: Server ID
     /// - Parameter credentialProtocol: Which login: imap or smtp
     /// - Parameter host: IMAP or SMTP host
     /// - Parameter port: Port (default 993 for imap, 465 for smtp)
     /// - Parameter username: Login name
-    /// - Parameter password: Password; over the socket it may be omitted when ~/.post.json has one
+    /// - Parameter password: Password; the daemon's own user and root may omit it when ~/.post.json has one
     /// - Parameter security: tls or starttls (default: from the port)
     @MCPTool
     public func setCredential(
