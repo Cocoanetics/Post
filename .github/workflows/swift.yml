@@ -190,6 +190,11 @@ jobs:
           # These changes affect only this job's disposable container.
           install -d -m 0700 "$fixture/root"
           python3 Scripts/prepare-cross-user-root-home.py "$fixture/root"
+          export HOME="$fixture/root"
+          echo "HOME=$HOME" >> "$GITHUB_ENV"
+          # Checkout configured Git trust in root's previous home. Re-establish
+          # only this workspace's trust in the isolated home used by this job.
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
           echo "POST_CROSS_USER_FIXTURE_ROOT=$fixture" >> "$GITHUB_ENV"
           install -d -m 0755 "$POST_CROSS_USER_SCRATCH" "$POST_CROSS_USER_CACHE"
           command -v setpriv
