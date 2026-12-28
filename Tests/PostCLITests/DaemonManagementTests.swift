@@ -529,7 +529,7 @@ final class DaemonManagementTests: XCTestCase {
     func testManagementClientRefusesSomethingElseAtTheSocketPath() async throws {
         let folder = try makeShortTemporaryFolder()
         let path = folder + "/postd.sock"
-        FileManager.default.createFile(atPath: path, contents: Data())
+        try Data().write(to: URL(fileURLWithPath: path))
         do {
             _ = try await PostProxy.withManagementClient(socketPath: path) { client in
                 try await client.listAPIKeys()

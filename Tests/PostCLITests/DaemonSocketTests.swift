@@ -125,7 +125,7 @@ final class DaemonSocketTests: XCTestCase {
 
     func testPrepareDirectoryRejectsAFileInTheWay() throws {
         let file = URL(fileURLWithPath: try shortFixture()).appendingPathComponent("file")
-        FileManager.default.createFile(atPath: file.path, contents: Data())
+        try Data().write(to: file)
         defer { try? FileManager.default.removeItem(at: file) }
 
         XCTAssertThrowsError(try DaemonSocket.prepareDirectory(forSocketAt: file.appendingPathComponent("postd.sock").path)) { error in
@@ -214,7 +214,7 @@ final class DaemonSocketTests: XCTestCase {
         }
 
         let file = folder + "/file.sock"
-        FileManager.default.createFile(atPath: file, contents: Data())
+        try Data().write(to: URL(fileURLWithPath: file))
         XCTAssertThrowsError(try DaemonSocket.verifySocketOwner(at: file)) { error in
             XCTAssertEqual(error as? DaemonSocketError, .notASocket(path: file))
         }
