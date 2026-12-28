@@ -49,6 +49,11 @@ HTTP/HTTPS refuse attachment paths, regardless of API or admin key; a trusted TL
 proxy does not change this. Admin-group membership alone does not grant file access.
 Drafts without attachment paths keep working over remote transports. Move the files
 and the drafting command to the daemon host and configure its socket before retrying.
+Use absolute attachment paths readable by the daemon and visible in its sandbox.
+Relative paths/globs and an unexpanded `~` use the daemon's working directory/home.
+A root CLI does not override the daemon's filesystem access. For the sample Linux
+service, stage files under `/var/lib/post/attachments`, not `/home` or host `/tmp`;
+see the repository's `Documentation/Linux.md` for provisioning.
 
 For a service daemon, each client's own `~/.post.json` needs the daemon's
 `socketPath` and `socketOwner` (expected service user name or UID). A reachable

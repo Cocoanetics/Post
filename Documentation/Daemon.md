@@ -348,6 +348,14 @@ proxy does not change this. Admin-group membership alone does not grant file acc
 Drafts without attachment paths keep working over remote transports. Move the files
 and the drafting command to the daemon host and configure its socket before retrying.
 
+Use absolute attachment paths readable by the daemon's user and visible in its
+sandbox. Relative paths and globs resolve from the daemon's working directory;
+a `~` passed through to the daemon (for example, in a quoted argument) uses the
+daemon user's home. They do not use the CLI's current directory or home. Shell
+expansion can happen before Post receives an argument. Running the CLI as root
+does not change the daemon's file permissions or sandbox. For the sample Linux
+service, see [attachment staging](Linux.md#draft-attachments-on-linux).
+
 This restriction is separate from management authorization and remote admin.
 Normal mail scope and server restrictions still apply to socket drafts.
 

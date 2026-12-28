@@ -270,8 +270,9 @@ post admin-key delete --id admin-xxxxxxxxxxxx
 
 #### `post draft` — Create a draft
 
-The body can be inline text or a file path. Markdown files are converted to an
-HTML alternative automatically.
+The body can be inline text or a file path read by the CLI. Markdown files are
+converted to an HTML alternative automatically. Attachment files are read by the
+daemon; the example assumes they have been staged there as described below.
 
 ```bash
 post draft --server work \
@@ -279,7 +280,7 @@ post draft --server work \
   --to recipient@example.com \
   --subject "Invoice" \
   --body letter.md \
-  --attach code.png invoice.pdf
+  --attach /var/lib/post/attachments/code.png /var/lib/post/attachments/invoice.pdf
 ```
 
 **Breaking change — draft attachments:** file paths and globs passed to `--attach`
@@ -290,6 +291,14 @@ HTTP/HTTPS refuse attachment paths, regardless of API or admin key; a trusted TL
 proxy does not change this. Admin-group membership alone does not grant file access.
 Drafts without attachment paths keep working over remote transports. Move the files
 and the drafting command to the daemon host and configure its socket before retrying.
+
+Use absolute attachment paths readable by the daemon's user and visible in its
+sandbox. Relative paths and globs resolve from the daemon's working directory;
+a `~` passed through to the daemon (for example, in a quoted argument) uses the
+daemon user's home. They do not use the CLI's current directory or home. Shell
+expansion can happen before Post receives an argument. Running the CLI as root
+does not change the daemon's file permissions or sandbox. For the sample Linux
+service, see [attachment staging](Linux.md#draft-attachments-on-linux).
 
 Files passed with `--attach` are ordinary downloadable attachments by default.
 To place one inline at a specific point in a Markdown body, use its filename as
@@ -305,7 +314,7 @@ Kind regards
 
 At draft creation time, Post replaces that target with a generated Content-ID
 and marks the matching file as inline. The match uses the file's basename, so
-`attachment:code.png` matches `--attach ./images/code.png`. Files not referenced
+`attachment:code.png` matches `--attach /var/lib/post/attachments/code.png`. Files not referenced
 this way, including `invoice.pdf` above, remain ordinary attachments. Inline
 files can be downloaded later with `post attachment --cid`; ordinary attachments
 use `--filename`.

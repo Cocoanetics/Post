@@ -37,7 +37,7 @@ extension PostCLI {
         @Option(
             name: .long,
             parsing: .upToNextOption,
-            help: "Daemon-host file paths or glob patterns (repeatable); requires its Unix socket as the daemon owner or root. TCP/Bonjour and HTTP/HTTPS refuse paths regardless of key. In Markdown, use attachment:<filename> as a link or image target to place a file inline."
+            help: "Daemon-host file paths or glob patterns (repeatable). Use absolute paths readable by the daemon in its sandbox; relative paths/globs and an unexpanded ~ use its working directory/home. Requires its Unix socket as the daemon owner or root. TCP/Bonjour and HTTP/HTTPS refuse paths regardless of key. In Markdown, use attachment:<filename> as a link or image target to place a file inline."
         )
         var attach: [String] = []
 

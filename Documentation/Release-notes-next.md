@@ -19,7 +19,13 @@ Drafts without attachment paths continue to work remotely.
 To migrate attachment workflows, move the files and drafting command to the
 daemon host, configure the correct `socketPath`, and run as the daemon owner or
 root. On macOS, a Bonjour fallback cannot substitute for a working socket.
-Mail scopes and server restrictions still apply.
+Mail scopes and server restrictions still apply. Use absolute paths readable by
+the daemon's user and visible inside its sandbox. Relative paths/globs resolve
+from the daemon's working directory; an unexpanded `~` uses its user's home,
+not the CLI's. Shell expansion may happen before Post receives the argument.
+The sample Linux service hides `/home` and uses a private `/tmp`; stage files
+under `/var/lib/post/attachments` with private service-owned permissions as in
+the Linux guide. Running the CLI as root does not override daemon access.
 
 Service-account administrators can manage credentials and keys as their own
 users: configure a reachable service-owned `0750` socket directory and `0660`

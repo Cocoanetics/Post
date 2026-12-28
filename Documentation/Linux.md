@@ -210,6 +210,27 @@ Drafts without attachment paths keep working over remote transports. Move the fi
 and the drafting command to the daemon host and configure its socket before retrying.
 
 
+Use absolute attachment paths readable by the daemon's user and visible in its
+sandbox. Relative paths and globs resolve from the daemon's working directory;
+a `~` passed through to the daemon (for example, in a quoted argument) uses the
+daemon user's home. They do not use the CLI's current directory or home. Shell
+expansion can happen before Post receives an argument. Running the CLI as root
+does not change the daemon's file permissions or sandbox. The sample `postd.service` runs as `User=post` with `ProtectHome=yes` and
+`PrivateTmp=yes`: `/home` is hidden and the host's `/tmp` is not the daemon's
+private `/tmp`. Do not stage files in either location. Use, for example,
+`/var/lib/post/attachments`, inside the service's accessible state directory:
+
+```bash
+# Stage an attachment on the daemon host; substitute an existing source file.
+sudo install -d -o post -g post -m 0700 /var/lib/post/attachments
+sudo install -o post -g post -m 0600 /absolute/source/invoice.pdf /var/lib/post/attachments/invoice.pdf
+```
+
+Then use `--attach /var/lib/post/attachments/invoice.pdf` in a draft command as
+the daemon owner or root over the socket. File staging is separate from socket
+authorization: a root CLI cannot make a hidden or unreadable file visible to the
+service. Keep the staging directory private and remove files when no longer needed.
+
 ### Keeping the key in a systemd credential
 
 Optional, and easiest before any secret is stored. The store must be created with the
