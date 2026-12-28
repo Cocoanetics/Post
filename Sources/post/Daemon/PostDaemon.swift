@@ -155,18 +155,6 @@ extension PostDaemon {
                 )
             }
 
-            // The CLI's way in, on every platform (#77). Its path is resolved before anything
-            // listens, so a path that does not fit sun_path stops the daemon with a clear message.
-            let socketPath = try DaemonSocket.path(configuredPath: configuration.socketPath)
-            try DaemonSocket.prepareDirectory(forSocketAt: socketPath)
-            // Passwords and API keys travel over the socket: refuse a folder where another user
-            // could put a socket of their own.
-            try DaemonSocket.validateDirectory(forSocketAt: socketPath)
-            // Only the daemon's user can connect (0600), or with "adminGroup" that group too (0660).
-            let socketTransport = UnixSocketTransport(
-                server: server, path: socketPath,
-                mode: adminGroupID == nil ? 0o600 : 0o660, groupID: adminGroupID)
-
             // Other MCP clients: TCP with a Bonjour advertisement where Network.framework
             // exists, and HTTP+SSE when `httpPort` is set. Both require an API key once one
             // exists; with `remoteAdmin`, HTTP always requires one.
@@ -177,9 +165,9 @@ extension PostDaemon {
             #endif
 
             do {
-                try await socketTransport.start()
+                let socketTransport = try await startSocket(server: server, configuration: configuration, adminGroupID: adminGroupID)
                 transports.append(socketTransport)
-                daemonLogger.info("MCP Unix socket listening on \(socketPath)")
+                daemonLogger.info("MCP Unix socket listening on \(socketTransport.path)")
 
                 if let httpPort = configuration.httpPort {
                     let httpTransport = httpTransport(server: server, port: httpPort, remoteAdmin: configuration.remoteAdmin)
@@ -629,5 +617,28 @@ func bootstrapDaemonLogging(level: Logger.Level) {
         var handler = StreamLogHandler.standardError(label: label)
         handler.logLevel = level
         return handler
+    }
+}
+
+extension PostDaemon.Start {
+    /// Shared by foreground startup and production-path tests. socketOwner is client-only.
+    static func startSocket(
+        server: PostServer, configuration: PostConfiguration, adminGroupID: UInt32?
+    ) async throws -> UnixSocketTransport {
+        let requested = try DaemonSocket.path(configuredPath: configuration.socketPath)
+        let context = try DaemonSocket.prepareStartup(at: requested, groupID: adminGroupID)
+        let path = context.directory + (context.directory == "/" ? "" : "/") + URL(fileURLWithPath: requested).lastPathComponent
+        try DaemonSocket.validateLength(path)
+        let transport = UnixSocketTransport(server: server, path: path,
+                                            mode: adminGroupID == nil ? 0o600 : 0o660, groupID: adminGroupID)
+        defer { withExtendedLifetime(context) {} }
+        do {
+            try await transport.start()
+            try DaemonSocket.validateStartedEndpoint(at: path, context: context, groupID: adminGroupID)
+            return transport
+        } catch {
+            try? await transport.stop()
+            throw error
+        }
     }
 }

@@ -278,6 +278,10 @@ final class DaemonManagementTests: XCTestCase {
         XCTAssertFalse(policy.allows(PeerCredentials(uid: 502, gid: 20, pid: 1)), "another user")
         XCTAssertFalse(ManagementAccessPolicy(ownerUID: 501).allows(PeerCredentials(uid: 502, gid: 80, pid: nil)), "no admin group configured")
 
+        XCTAssertTrue(policy.isDaemonUser(PeerCredentials(uid: 501, gid: 20, pid: 1)))
+        XCTAssertTrue(policy.isDaemonUser(PeerCredentials(uid: 0, gid: 0, pid: 1)), "root")
+        XCTAssertFalse(policy.isDaemonUser(PeerCredentials(uid: 502, gid: 80, pid: 1)), "the admin group may manage, no more")
+
         XCTAssertThrowsError(try policy.authorize(nil)) { error in
             XCTAssertEqual(error as? ManagementAccessError, .notOverSocket)
         }
@@ -387,6 +391,36 @@ final class DaemonManagementTests: XCTestCase {
         await assertThrows(
             try await client.deleteCredential(server: "work", credentialProtocol: .imap),
             containing: "No credential found")
+    }
+
+    func testAnAdminGroupMemberMustGiveThePassword() async throws {
+        let me = UInt32(geteuid())
+        try XCTSkipIf(me == 0, "root may read ~/.post.json itself")
+        // The daemon pretends to run as another user, whose ~/.post.json a member cannot read.
+        let daemon = try await startDaemon(
+            configurationJSON: Self.twoServers,
+            policy: ManagementAccessPolicy(ownerUID: me &+ 4242, adminGroupID: UInt32(getegid())))
+        let (proxy, client) = try await socketClient(daemon)
+        defer { Task { await proxy.disconnect() } }
+
+        // Filled in, the file's password would go to whatever host the member names.
+        for host in ["evil.invalid", nil] {
+            await assertThrows(
+                try await client.setCredential(
+                    server: "work", credentialProtocol: .imap, host: host, port: nil, username: nil,
+                    password: nil, security: nil),
+                containing: "only for its own user and root")
+        }
+        XCTAssertTrue(try CredentialStore(store: daemon.secrets).list().isEmpty, "nothing was stored")
+        // So the CLI is told that there is none to fill in, and asks for it.
+        let defaults = try await client.credentialDefaults(server: "work", credentialProtocol: .imap)
+        XCTAssertFalse(defaults.hasPassword)
+        XCTAssertEqual(defaults.host, "imap.work.invalid")
+
+        _ = try await client.setCredential(
+            server: "work", credentialProtocol: .imap, host: nil, port: nil, username: nil,
+            password: "given-secret", security: nil)
+        XCTAssertEqual(try CredentialStore(store: daemon.secrets).fullCredentials(forLabel: "work")?.password, "given-secret")
     }
 
     func testDaemonWithoutServersTakesTheFirstLogin() async throws {
@@ -550,5 +584,68 @@ final class CLISecretAccessTests: XCTestCase {
         }
         XCTAssertGreaterThan(scanned, 20, "the scan found the CLI's sources")
         XCTAssertEqual(findings, [], "the CLI reaches the secret store directly")
+    }
+}
+
+extension DaemonManagementTests {
+    func testManagementConnectorUsesVerifiedSettingsSnapshot() async throws {
+        let daemon = try await startDaemon()
+        let file = URL(fileURLWithPath: try makeShortTemporaryFolder() + "/client.json")
+        try JSONEncoder().encode(ClientSocketSettingsForTest(socketPath: daemon.socketPath, socketOwner: String(geteuid()))).write(to: file)
+        let result = try await PostProxy.withManagementClient(configurationFile: file, beforeConnect: { _ in
+            try Data(#"{"socketPath":"/absent/s","socketOwner":0}"#.utf8).write(to: file, options: .atomic)
+        }) { client in try await client.listAPIKeys() }
+        XCTAssertTrue(result.isEmpty)
+    }
+
+    private struct ClientSocketSettingsForTest: Encodable {
+        let socketPath: String
+        let socketOwner: String?
+    }
+
+    func testManagementConnectorRejectsUntrustedPathsBeforeSending() async throws {
+        let directory = try makeShortTemporaryFolder()
+        let path = directory + "/s"
+        let listener = try SocketConnectionProbe(path: path)
+        let file = URL(fileURLWithPath: try makeShortTemporaryFolder() + "/client.json")
+        try Data("{}".utf8).write(to: file)
+        for pin in [nil, String(geteuid())] as [String?] {
+            try JSONEncoder().encode(ClientSocketSettingsForTest(socketPath: path, socketOwner: pin)).write(to: file)
+            XCTAssertEqual(chmod(directory, 0o777), 0)
+            defer { _ = chmod(directory, 0o700) }
+            var connected = false
+            var sent = false
+            do {
+                _ = try await PostProxy.withManagementClient(configurationFile: file, beforeConnect: { _ in connected = true }) { client in
+                    sent = true
+                    return try await client.createAPIKey(servers: [], scopes: nil)
+                }
+                XCTFail("unsafe path was accepted")
+            } catch { XCTAssertTrue(error is DaemonSocketError, "\(error)") }
+            XCTAssertFalse(connected)
+            XCTAssertFalse(sent)
+            XCTAssertFalse(try listener.receivedConnection(), "the listener received no protocol or secret bytes")
+        }
+    }
+}
+
+
+extension DaemonManagementTests {
+    func testEndpointReplacementImmediatelyBeforeProductionConnect() async throws {
+        for pin in [nil, String(geteuid())] as [String?] {
+            let directory = try makeShortTemporaryFolder()
+            let path = directory + "/s"
+            let listener = try SocketConnectionProbe(path: path)
+            let file = URL(fileURLWithPath: directory + "/client.json")
+            try JSONEncoder().encode(ClientSocketSettingsForTest(socketPath: path, socketOwner: pin)).write(to: file)
+            do {
+                _ = try await PostProxy.withManagementClient(configurationFile: file, beforeConnect: { _ in
+                    XCTAssertEqual(unlink(path), 0)
+                    XCTAssertEqual(symlink("/dev/null", path), 0)
+                }) { client in try await client.listAPIKeys() }
+                XCTFail("replaced endpoint")
+            } catch { XCTAssertTrue(error is DaemonSocketError, "\(error)") }
+            XCTAssertFalse(try listener.receivedConnection())
+        }
     }
 }

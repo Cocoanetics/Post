@@ -12,7 +12,7 @@ public enum ManagementError: Error, LocalizedError, Equatable, Sendable {
     case invalidSecurity(String)
     /// `deleteAPIKey` was given neither or both of a token and an ID.
     case apiKeyToDelete
-    /// A remote admin left out the password, which only a caller over the socket may.
+    /// Someone other than the daemon's own user or root left out the password.
     case passwordRequired(server: String, credentialProtocol: String)
 
     public var errorDescription: String? {
@@ -33,9 +33,9 @@ public enum ManagementError: Error, LocalizedError, Equatable, Sendable {
             return "Name the API key to delete by its token or by its ID (key-…), not both."
         case .passwordRequired(let server, let credentialProtocol):
             return """
-                No password given for the \(credentialProtocol) login of server '\(server)'. A remote admin gives the \
-                password itself: the daemon never fills in the one from ~/.post.json for a call over HTTP, \
-                which could send it to a host of the caller's choosing.
+                No password given for the \(credentialProtocol) login of server '\(server)'. The daemon fills in \
+                the one from ~/.post.json only for its own user and root: for anyone else it could go to a host \
+                of the caller's choosing.
                 """
         }
     }
@@ -290,8 +290,17 @@ extension PostServer {
 // MARK: - Credentials
 
 extension PostServer {
-    /// - Parameter grant: Who asks. For a remote admin no password counts as known, since
-    ///   `setCredentialNow` fills none in for one.
+    /// Whether the daemon fills in a password from `~/.post.json` for the caller: only for its
+    /// own user and root. Anyone else could name a host of their own and have it sent there.
+    private func fillsInPassword(for grant: ManagementGrant) -> Bool {
+        guard case .socket(let peer) = grant else {
+            return false
+        }
+        return managementAccess.isDaemonUser(peer)
+    }
+
+    /// - Parameter grant: Who asks. A password counts as known only if `setCredentialNow` would
+    ///   fill it in for them.
     internal func credentialDefaultsNow(
         server: String, credentialProtocol: CredentialProtocol, grant: ManagementGrant
     ) throws -> CredentialDefaults {
@@ -302,12 +311,12 @@ extension PostServer {
             port: fallback.port,
             username: fallback.username,
             security: fallback.security?.rawValue,
-            hasPassword: !grant.isRemote && fallback.password?.isEmpty == false,
+            hasPassword: fillsInPassword(for: grant) && fallback.password?.isEmpty == false,
             defaultPort: credentialProtocol.defaultPort)
     }
 
-    /// - Parameter grant: Who is storing it. A remote admin must give the password: filled in
-    ///   from `~/.post.json`, it would go to whatever host the caller names.
+    /// - Parameter grant: Who is storing it. Only the daemon's own user and root may leave out
+    ///   the password (see `fillsInPassword(for:)`).
     internal func setCredentialNow(
         server: String,
         credentialProtocol: CredentialProtocol,
@@ -333,7 +342,7 @@ extension PostServer {
         let resolvedPassword: String
         if let password, !password.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             resolvedPassword = password
-        } else if grant.isRemote {
+        } else if !fillsInPassword(for: grant) {
             throw ManagementError.passwordRequired(server: server, credentialProtocol: credentialProtocol.rawValue)
         } else if let fallbackPassword = fallback.password, !fallbackPassword.isEmpty {
             resolvedPassword = fallbackPassword

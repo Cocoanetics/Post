@@ -50,9 +50,19 @@ public struct ManagementAccessPolicy: Sendable, Equatable {
         self.trustedProxies = trustedProxies
     }
 
+    /// Whether `peer`, a caller over the socket, is the daemon's own user or root: the callers
+    /// that can read the daemon's files themselves.
+    ///
+    /// Only for them does the daemon open a file by a path the caller gives, or fill in a
+    /// password from `~/.post.json`. For anyone else, `adminGroup` included, it would hand out
+    /// what the caller cannot read.
+    public func isDaemonUser(_ peer: PeerCredentials) -> Bool {
+        peer.uid == ownerUID || peer.uid == 0
+    }
+
     /// Whether `peer`, a caller over the socket, may manage keys and credentials.
     public func allows(_ peer: PeerCredentials) -> Bool {
-        if peer.uid == ownerUID || peer.uid == 0 {
+        if isDaemonUser(peer) {
             return true
         }
         if let adminGroupID, peer.gid == adminGroupID {

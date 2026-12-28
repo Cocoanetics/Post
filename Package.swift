@@ -119,9 +119,11 @@ let package = Package(
             name: "PostVersionGeneratorPlugin",
             capability: .buildTool()
         ),
+        .target(name: "CPostAccess"),
         .target(
             name: "PostServer",
             dependencies: [
+                "CPostAccess",
                 .product(name: "SwiftMCP", package: "SwiftMCP"),
                 .product(name: "SwiftMail", package: "SwiftMail"),
                 .product(name: "SwiftTextHTML", package: "SwiftText"),

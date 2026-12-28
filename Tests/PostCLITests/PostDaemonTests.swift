@@ -241,3 +241,115 @@ final class DaemonLogLevelTests: XCTestCase {
         XCTAssertEqual(DaemonLogLevel.level(forLabel: "com.cocoanetics.Post.PostServer"), .trace)
     }
 }
+
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Musl)
+import Musl
+#endif
+import PostServer
+import SwiftMCP
+
+final class PostDaemonSocketStartupTests: XCTestCase {
+    private func fixture() throws -> String {
+        var template = Array("/tmp/poststart.XXXXXX".utf8CString)
+        guard let pointer = mkdtemp(&template) else { throw POSIXError(.EIO) }
+        let root = URL(fileURLWithPath: String(cString: pointer)).resolvingSymlinksInPath().path
+        XCTAssertEqual(chmod(root, 0o755), 0)
+        addTeardownBlock { try? FileManager.default.removeItem(atPath: root) }
+        return root
+    }
+
+    private func start(_ path: String, group: UInt32? = nil, pin: SocketOwner? = nil) async throws -> UnixSocketTransport {
+        let configuration = PostConfiguration(servers: [:], httpPort: nil, socketPath: path, socketOwner: pin)
+        let server = PostServer(configuration: configuration, secretStore: InMemorySecretStore())
+        let transport = try await PostDaemon.Start.startSocket(server: server, configuration: configuration, adminGroupID: group)
+        addTeardownBlock { try? await transport.stop() }
+        return transport
+    }
+
+    func testProductionSocketStartupPermissions() async throws {
+        let root = try fixture()
+        for group in [nil, UInt32(getegid())] as [UInt32?] {
+            let path = root + (group == nil ? "/owner/nested/s" : "/group/nested/s")
+            let transport = try await start(path, group: group)
+            var info = stat()
+            XCTAssertEqual(lstat(transport.path, &info), 0)
+            XCTAssertEqual(info.st_mode & 0o7777, group == nil ? 0o600 : 0o660)
+            XCTAssertEqual(info.st_uid, geteuid())
+            if let group { XCTAssertEqual(info.st_gid, group) }
+            var directory = stat()
+            XCTAssertEqual(lstat(URL(fileURLWithPath: path).deletingLastPathComponent().path, &directory), 0)
+            XCTAssertEqual(directory.st_mode & 0o7777, group == nil ? 0o700 : 0o750)
+        }
+    }
+
+    func testProductionStartupRejectsUnsafeExistingPaths() async throws {
+        let root = try fixture()
+        let path = root + "/s"
+        XCTAssertTrue(FileManager.default.createFile(atPath: path, contents: Data()))
+        do { _ = try await start(path); XCTFail("regular endpoint") } catch { XCTAssertTrue(error is DaemonSocketError) }
+        XCTAssertEqual(unlink(path), 0)
+        XCTAssertEqual(symlink("/dev/null", path), 0)
+        do { _ = try await start(path); XCTFail("symlink endpoint") } catch { XCTAssertTrue(error is DaemonSocketError) }
+        XCTAssertEqual(unlink(path), 0)
+        XCTAssertEqual(chmod(root, 0o777), 0)
+        do { _ = try await start(path); XCTFail("unsafe directory") } catch { XCTAssertTrue(error is DaemonSocketError) }
+        XCTAssertEqual(chmod(root, 0o700), 0)
+        do { _ = try await start(path, group: UInt32(getegid())); XCTFail("inaccessible group directory") }
+        catch { XCTAssertTrue(error.localizedDescription.contains("traverse"), "\(error)") }
+    }
+
+    func testProductionStartupPropagatesPermissionFailures() async throws {
+        let root = try fixture()
+        XCTAssertEqual(chmod(root, 0o500), 0)
+        defer { _ = chmod(root, 0o700) }
+        try XCTSkipIf(geteuid() == 0, "root bypasses directory write checks; deterministic syscall failure injection is covered in DaemonSocketTests")
+        do { _ = try await start(root + "/new/s"); XCTFail("mkdirat should fail") }
+        catch { XCTAssertTrue(error.localizedDescription.contains("mkdirat"), "\(error)") }
+    }
+
+    func testClientSocketOwnerDoesNotChangeDaemonAuthorization() async throws {
+        let root = try fixture()
+        let transport = try await start(root + "/s", pin: SocketOwner(String(geteuid() &+ 4242)))
+        let proxy = MCPServerProxy(config: .unix(config: MCPServerUnixConfig(path: transport.path)))
+        try await proxy.connect()
+        _ = try await PostProxy(proxy: proxy).listAPIKeys()
+        await proxy.disconnect()
+    }
+}
+
+final class PostDaemonCrossUserTests: XCTestCase {
+    private func acceptance(_ scenario: String) throws {
+        let env = ProcessInfo.processInfo.environment
+        try XCTSkipUnless(env["POST_RUN_DISPOSABLE_CROSS_USER_TESTS"] == "1",
+                          "Missing explicit opt-in and operator-authorized disposable Linux environment; real distinct-UID acceptance is unverified.")
+        #if os(Linux)
+        try XCTSkipUnless(geteuid() == 0, "Disposable Linux root and UID/GID switching capabilities required")
+        for key in ["POST_CROSS_USER_AUTHORIZATION_RECORD", "POST_CROSS_USER_ENVIRONMENT_ID", "POST_CROSS_USER_FIXTURE_ROOT",
+                    "POST_CROSS_USER_POST", "POST_CROSS_USER_SERVICE_UID", "POST_CROSS_USER_MEMBER_UID",
+                    "POST_CROSS_USER_OUTSIDER_UID", "POST_CROSS_USER_ADMIN_GID"] {
+            try XCTSkipIf(env[key]?.isEmpty != false, "Missing \(key); root or opt-in alone does not authorize privileged fixtures")
+        }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        process.arguments = ["python3", root.appendingPathComponent("Scripts/test-cross-user.py").path, scenario]
+        process.environment = env
+        try process.run()
+        process.waitUntilExit()
+        XCTAssertEqual(process.terminationStatus, 0, "scenario=\(scenario); inspect retained disposable fixture logs")
+        #else
+        throw XCTSkip("Requires an operator-authorized disposable Linux environment, setpriv, root and isolated NSS homes; this host is not eligible")
+        #endif
+    }
+
+    func testFreshGroupDirectoryAccessMatrix() throws { try acceptance("fresh") }
+    func testPrecreatedGroupDirectoryAccessMatrix() throws { try acceptance("precreated") }
+    func testRestrictiveUmaskAccessMatrix() throws { try acceptance("umask") }
+    func testGroupUnsetAccessMatrix() throws { try acceptance("unset") }
+    func testCrossUserStartupNegativeCases() throws { try acceptance("negative") }
+    func testCrossUserClientReplacementCases() throws { try acceptance("replacement") }
+}

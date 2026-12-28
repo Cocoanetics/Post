@@ -27,6 +27,7 @@ public enum PostServerError: Error, LocalizedError, Sendable {
     case attachmentDataMissing(filename: String)
     case noIdleEnabledServers
     case emptyBody(uid: Int)
+    case attachmentPathsRequireSocket
     case fileNotFound(String)
     case noGlobMatches(String)
     case unsupportedPlatform(String)
@@ -67,6 +68,8 @@ public enum PostServerError: Error, LocalizedError, Sendable {
             return "No servers configured with `idle: true` in ~/.post.json."
         case .emptyBody(let uid):
             return "Message UID \(uid) has no text or HTML body to export."
+        case .attachmentPathsRequireSocket:
+            return "Draft attachment paths require an authorized local caller. Use the `post` command on the daemon machine over its Unix socket."
         case .fileNotFound(let path):
             return "File not found: '\(path)'."
         case .noGlobMatches(let pattern):
@@ -186,6 +189,24 @@ public actor PostServer {
     internal let credentialStore: CredentialStore
     /// `~/.post.json`, reread when a login changes and on reload.
     internal let configurationFile: URL
+    // Narrow test seams: observe the attachment filesystem boundary and replace mail delivery.
+    internal var attachmentFileAccess: (@Sendable (String) -> Void)?
+    internal var draftWriter: (@Sendable (Email, String?) async throws -> DraftResult)?
+
+    internal func configureDraftTesting(
+        fileAccess: @escaping @Sendable (String) -> Void,
+        writer: @escaping @Sendable (Email, String?) async throws -> DraftResult
+    ) {
+        attachmentFileAccess = fileAccess
+        draftWriter = writer
+    }
+
+    internal static func authorizeAttachmentPaths(peer: PeerCredentials?, policy: ManagementAccessPolicy) throws {
+        guard let peer, policy.isDaemonUser(peer) else {
+            throw PostServerError.attachmentPathsRequireSocket
+        }
+    }
+
     /// Who may call the management tools: over the Unix socket, or an admin key over HTTPS.
     internal let managementAccess: ManagementAccessPolicy
     /// The admin keys of remote admin (#82), in the same secret store; only hashes are kept.
@@ -467,9 +488,9 @@ public actor PostServer {
     }
 
     /// What is already known for a server's IMAP or SMTP login (host, port, username, security, and
-    /// whether ~/.post.json has a password to fill in, which it never does for a remote admin), so a
-    /// client asks only for the rest. Returns no secret. Management tool: over the daemon's Unix
-    /// socket, or for an admin key over HTTPS.
+    /// whether the daemon would fill in the password from ~/.post.json, as it does only for its own
+    /// user and root), so a client asks only for the rest. Returns no secret. Management tool: over
+    /// the daemon's Unix socket, or for an admin key over HTTPS.
     /// - Parameter server: Server ID
     /// - Parameter credentialProtocol: Which login: imap or smtp
     @MCPTool
@@ -481,14 +502,14 @@ public actor PostServer {
 
     /// Stores a server's IMAP or SMTP password login in the daemon's secret store, replacing the
     /// previous one; the next connection uses it. Missing values come from ~/.post.json and, for
-    /// SMTP, the stored IMAP login; a remote admin always gives the password. Management tool: over
-    /// the daemon's Unix socket, or for an admin key over HTTPS.
+    /// SMTP, the stored IMAP login; the password only for the daemon's own user and root.
+    /// Management tool: over the daemon's Unix socket, or for an admin key over HTTPS.
     /// - Parameter server: Server ID
     /// - Parameter credentialProtocol: Which login: imap or smtp
     /// - Parameter host: IMAP or SMTP host
     /// - Parameter port: Port (default 993 for imap, 465 for smtp)
     /// - Parameter username: Login name
-    /// - Parameter password: Password; over the socket it may be omitted when ~/.post.json has one
+    /// - Parameter password: Password; the daemon's own user and root may omit it when ~/.post.json has one
     /// - Parameter security: tls or starttls (default: from the port)
     @MCPTool
     public func setCredential(
@@ -1300,6 +1321,14 @@ public actor PostServer {
         inReplyTo: String? = nil,
         references: String? = nil
     ) async throws -> DraftResult {
+        if let attachments, !attachments.isEmpty {
+            // Only Unix-socket sessions carry kernel peer credentials. Never use
+            // lastSocketCaller or the remote-management/admin-key admission path.
+            try Self.authorizeAttachmentPaths(peer: await Session.current?.peerCredentials, policy: managementAccess)
+        }
+        try await assertScopeAllowed("imap")
+        try await assertServerAccessAllowed(serverId)
+
         let sender = try Self.parseAddress(from)
         let recipients = try Self.parseAddressList(to)
         let ccRecipients = try cc.map(Self.parseAddressList) ?? []
@@ -1312,6 +1341,7 @@ public actor PostServer {
                 .split(separator: ",")
                 .flatMap { segment -> [String] in
                     let trimmed = segment.trimmingCharacters(in: .whitespacesAndNewlines)
+                    attachmentFileAccess?("expand")
                     let expanded = NSString(string: trimmed).expandingTildeInPath
                     if expanded.contains("*") || expanded.contains("?") || expanded.contains("[") {
                         let matches = Self.expandGlob(expanded)
@@ -1325,6 +1355,7 @@ public actor PostServer {
 
             let urls = try resolvedPaths.map { path in
                 let url = URL(fileURLWithPath: path)
+                attachmentFileAccess?("probe")
                 guard FileManager.default.fileExists(atPath: url.path) else {
                     throw PostServerError.fileNotFound(url.path)
                 }
@@ -1333,7 +1364,8 @@ public actor PostServer {
             let prepared = try Self.prepareAttachments(
                 from: urls,
                 resolvingReferencesIn: body,
-                format: format
+                format: format,
+                fileAccess: attachmentFileAccess
             )
             resolvedBody = prepared.body
             emailAttachments = prepared.attachments
@@ -1377,6 +1409,10 @@ public actor PostServer {
             attachments: emailAttachments
         )
         email.additionalHeaders = additionalHeaders
+
+        if let draftWriter {
+            return try await draftWriter(email, mailbox)
+        }
 
         return try await withServer(serverId: serverId) { server in
             _ = try await server.listSpecialUseMailboxes()
@@ -1431,7 +1467,8 @@ public actor PostServer {
     static func prepareAttachments(
         from urls: [URL],
         resolvingReferencesIn body: String,
-        format: BodyFormat
+        format: BodyFormat,
+        fileAccess: (@Sendable (String) -> Void)? = nil
     ) throws -> (body: String, attachments: [Attachment]) {
         let references = format == .markdown
             ? markdownAttachmentReferences(in: body)
@@ -1461,6 +1498,7 @@ public actor PostServer {
         }
 
         let attachments = try urls.enumerated().map { index, url in
+            fileAccess?("read")
             if let contentID = contentIDByAttachmentIndex[index] {
                 return try Attachment(
                     fileURL: url,

@@ -125,6 +125,8 @@ public struct PostConfiguration: Codable, Sendable {
   public let httpPort: Int?
   /// Where the daemon's Unix socket lives, if not in the default place (see `DaemonSocket`).
   public let socketPath: String?
+  /// Client-only expected daemon UID or account name; never grants daemon permission.
+  public let socketOwner: SocketOwner?
   /// A group, by name or numeric ID, whose members may manage API keys and credentials
   /// over the daemon's socket next to the daemon's own user and root. When set, the
   /// socket is created `0660` with this group. In `~/.post.json` a string or a number.
@@ -139,11 +141,12 @@ public struct PostConfiguration: Codable, Sendable {
 
   public init(
     servers: [String: ServerConfiguration], httpPort: Int?, socketPath: String? = nil,
-    adminGroup: String? = nil, remoteAdmin: Bool = false, trustedProxies: [String] = []
+    socketOwner: SocketOwner? = nil, adminGroup: String? = nil, remoteAdmin: Bool = false, trustedProxies: [String] = []
   ) {
     self.servers = servers
     self.httpPort = httpPort
     self.socketPath = socketPath
+    self.socketOwner = socketOwner
     self.adminGroup = adminGroup
     self.remoteAdmin = remoteAdmin
     self.trustedProxies = trustedProxies
@@ -153,6 +156,7 @@ public struct PostConfiguration: Codable, Sendable {
     case servers
     case httpPort
     case socketPath
+    case socketOwner
     case adminGroup
     case remoteAdmin
     case trustedProxies
@@ -163,6 +167,7 @@ public struct PostConfiguration: Codable, Sendable {
     try container.encode(servers, forKey: .servers)
     try container.encodeIfPresent(httpPort, forKey: .httpPort)
     try container.encodeIfPresent(socketPath, forKey: .socketPath)
+    try container.encodeIfPresent(socketOwner, forKey: .socketOwner)
     try container.encodeIfPresent(adminGroup, forKey: .adminGroup)
     if remoteAdmin {
       try container.encode(remoteAdmin, forKey: .remoteAdmin)
@@ -172,18 +177,13 @@ public struct PostConfiguration: Codable, Sendable {
     }
   }
 
-  private struct SocketPathSetting: Decodable {
-    let socketPath: String?
+  /// Both client settings are read once from the same verified descriptor.
+  public static func clientSocketSettings(in fileURL: URL = PostConfiguration.defaultFileURL) throws -> ClientSocketSettings {
+    try verifiedClientSocketSettings(in: fileURL)
   }
 
-  /// The `socketPath` setting of the configuration file, if the file exists and sets it.
-  /// Reads nothing else, so it needs neither a configured account nor the secret store.
   public static func socketPathSetting(in fileURL: URL = PostConfiguration.defaultFileURL) throws -> String? {
-    guard FileManager.default.fileExists(atPath: fileURL.path) else {
-      return nil
-    }
-    let data = try Data(contentsOf: fileURL)
-    return try JSONDecoder().decode(SocketPathSetting.self, from: data).socketPath
+    try clientSocketSettings(in: fileURL).socketPath
   }
 
   private struct LegacyIMAPServerConfiguration: Decodable {
@@ -194,6 +194,7 @@ public struct PostConfiguration: Codable, Sendable {
     let container = try decoder.container(keyedBy: CodingKeys.self)
     httpPort = try container.decodeIfPresent(Int.self, forKey: .httpPort)
     socketPath = try container.decodeIfPresent(String.self, forKey: .socketPath)
+    socketOwner = try container.decodeIfPresent(SocketOwner.self, forKey: .socketOwner)
     if let number = try? container.decodeIfPresent(Int.self, forKey: .adminGroup) {
       adminGroup = String(number)
     } else {
@@ -261,14 +262,14 @@ public struct PostConfiguration: Codable, Sendable {
 
     return PostConfiguration(
       servers: mergedServers, httpPort: file?.httpPort, socketPath: file?.socketPath,
-      adminGroup: file?.adminGroup, remoteAdmin: file?.remoteAdmin ?? false,
+      socketOwner: file?.socketOwner, adminGroup: file?.adminGroup, remoteAdmin: file?.remoteAdmin ?? false,
       trustedProxies: file?.trustedProxies ?? [])
   }
 
   /// A copy with `servers` replaced and every other setting kept.
   public func replacingServers(_ servers: [String: ServerConfiguration]) -> PostConfiguration {
     PostConfiguration(
-      servers: servers, httpPort: httpPort, socketPath: socketPath, adminGroup: adminGroup,
+      servers: servers, httpPort: httpPort, socketPath: socketPath, socketOwner: socketOwner, adminGroup: adminGroup,
       remoteAdmin: remoteAdmin, trustedProxies: trustedProxies)
   }
 
