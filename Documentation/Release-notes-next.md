@@ -36,8 +36,11 @@ store private. Post validates existing directories rather than repairing them.
 Restart after socket/group or directory changes. Management requires the
 configured **effective GID**; supplementary-only membership is insufficient.
 On Linux use `sg postadmin -c 'post api-key list'`. Members no longer need to sudo
-as the service user. The owner pin establishes client trust and grants no daemon
-authorization.
+as the service user. The owner pin establishes client trust only for
+`post credential`, `post api-key` and `post admin-key`, and grants no daemon
+authorization. Mail commands such as `post draft` and `post servers` do not enforce
+this pin or the management route/endpoint-owner checks; do not rely on it to
+protect their tokens or mail content.
 
 See [daemon configuration](Daemon.md#admingroup), [Linux service setup](Linux.md#letting-an-admin-group-manage-keys-and-credentials)
 and [draft usage](CLI.md#post-draft--create-a-draft).

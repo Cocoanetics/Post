@@ -91,7 +91,7 @@ Each key is a **server ID** — a short name you'll use with `--server` in the C
 |-------|------|---------|-------------|
 | `httpPort` | `Int` | — | Enable HTTP+SSE transport on this port (in addition to the socket and Bonjour) |
 | `socketPath` | `String` | see [Unix socket](#unix-socket-always-on) | Where the daemon's Unix socket lives; an absolute path or one starting with `~/` |
-| `socketOwner` | `String` or UID integer | — | Client trust pin: expected daemon endpoint owner, a resolvable user name or UID 0–4294967294; set in each client configuration for a separate service user (see [adminGroup](#admingroup)) |
+| `socketOwner` | `String` or UID integer | — | Management-command trust pin (`post credential`, `post api-key`, `post admin-key` only): expected daemon endpoint owner, a resolvable user name or UID 0–4294967294; set in each client configuration for a separate service user (see [adminGroup](#admingroup)) |
 | `adminGroup` | `String` or `Int` | — | A group (name or ID) whose members may manage API keys and credentials over the socket; the socket is then created `0660` with this group (see [Managing API keys and credentials](#managing-api-keys-and-credentials)) |
 | `remoteAdmin` | `Bool` | `false` | Require a valid key for every HTTP request, and let an admin key manage the daemon over HTTPS through a proxy in `trustedProxies` (see [Remote admin](#remote-admin)) |
 | `trustedProxies` | `[String]` | `[]` | IP addresses or CIDR ranges of the TLS-terminating reverse proxies in front of `httpPort` (see [Remote admin](#remote-admin)) |
@@ -265,7 +265,7 @@ browser sign-in itself, and sends only the result.
   or, when `adminGroup` is set, a process whose effective group is that group.
 - **Socket checks.** The daemon validates the whole directory route and endpoint before
   startup. The final directory must belong to root or the daemon owner and exclude group/world
-  write. The CLI validates the route and endpoint before sending requests; see the owner pin
+  write. Management commands validate the route and endpoint before sending requests; see the owner pin
   and provisioning rules below.
 - **Audit log.** Every management call is logged, admitted or refused: who made it, from where,
   and what it did, never a password, token or key. With [`remoteAdmin`](#remote-admin), the HTTP
@@ -312,11 +312,17 @@ Each member sets **their own** `~/.post.json`:
 { "socketPath": "/run/post/postd.sock", "socketOwner": "post" }
 ```
 
-`socketOwner` pins the expected endpoint UID. It accepts a resolvable user name,
+`socketOwner` pins the expected endpoint UID **only for `post credential`,
+`post api-key` and `post admin-key`**. Mail commands, including `post draft` and
+`post servers`, do not enforce this pin or the management route/endpoint-owner
+checks; they may send API tokens and mail content to the configured socket.
+Do not rely on `socketOwner` to protect mail-command connections.
+
+For management commands, it accepts a resolvable user name,
 a digit string, or a UID integer from 0 through 4294967294; invalid values fail
 explicitly. With a pin the route may also belong to that service UID, and the
-endpoint must belong exactly to it. Without a pin, the CLI trusts only root or
-its own UID for the route and endpoint. The pin grants no daemon authorization
+endpoint must belong exactly to it. Without a pin, management commands trust only
+root or the caller's UID for the route and endpoint. The pin grants no daemon authorization
 and does not change the UID under which the daemon runs. Management loads
 `socketPath` and `socketOwner` from one verified configuration snapshot without
 opening mail accounts or the secret store; unsafe or malformed configuration fails.

@@ -56,7 +56,11 @@ service, stage files under `/var/lib/post/attachments`, not `/home` or host `/tm
 see the repository's `Documentation/Linux.md` for provisioning.
 
 For a service daemon, each client's own `~/.post.json` needs the daemon's
-`socketPath` and `socketOwner` (expected service user name or UID). A reachable
+`socketPath` and, for management, `socketOwner` (expected service user name or UID).
+Only `post credential`, `post api-key` and `post admin-key` enforce that pin and
+the management route/endpoint-owner checks. Mail commands including `post draft`
+and `post servers` do not; do not rely on it to protect their tokens or content.
+A reachable
 0750 service-owned directory and 0660 socket let an effective `adminGroup` member
 manage credentials without becoming the service user; supplementary membership
 alone is refused. On Linux use `sg postadmin -c 'post api-key list'`. Restart the

@@ -74,12 +74,12 @@ or belongs to another user than the daemon's or root.
 
 Only the daemon reads and writes the secret store. `post credential …` and `post api-key …`
 send their requests over the socket, and the daemon accepts them only there, only from its own
-user, root or the configured `adminGroup`; never over HTTP, whatever API key is sent. The CLI
-checks the socket route and owner, using `socketOwner` when a separate service user owns it. See
+user, root or the configured `adminGroup`; never over HTTP, whatever API key is sent. Management commands
+check the socket route and owner, using `socketOwner` when a separate service user owns it. See
 [Managing API keys and credentials](Daemon.md#managing-api-keys-and-credentials) for the trust model.
 
 Daemon and CLI must work out the same path. Each user can configure their own
-`~/.post.json` with the same `socketPath` and the expected service `socketOwner`. A daemon started from a login shell uses `$XDG_RUNTIME_DIR`; a CLI run from cron
+`~/.post.json` with the same `socketPath` and, for management commands, the expected service `socketOwner`. A daemon started from a login shell uses `$XDG_RUNTIME_DIR`; a CLI run from cron
 or over a session without it falls back to `~/.post/postd.sock` and would not find it. If that
 happens, set `socketPath` in `~/.post.json` so both use one fixed path.
 
@@ -182,8 +182,12 @@ Each member's own `~/.post.json` needs:
 ```
 
 Use a resolvable service user name or UID for `socketOwner`. Without that pin a
-distinct user's CLI refuses the service-owned socket. The pin only establishes
-client trust; daemon management still requires its owner, root or the configured
+distinct user's management commands refuse the service-owned socket. Only
+`post credential`, `post api-key` and `post admin-key` enforce this pin and the
+management route/endpoint-owner checks. Mail commands such as `post draft` and
+`post servers` do not; they may send API tokens and mail content to the configured
+socket without these checks. The pin establishes management-client trust;
+daemon management still requires its owner, root or the configured
 effective GID. Supplementary-only membership is refused. After group membership
 is provisioned, start a new login session and use Linux `sg` to select the GID:
 
