@@ -82,3 +82,16 @@ The active worker feed was checked before editing: no surviving #82 worker
 was found; #96 workers were finished and documentation ownership handed to #97.
 No preserved patch was reused (the stash list was empty); the delivered
 socket-only implementation and transport tests were read directly.
+
+## Startup refusal assertions (#100)
+
+The fixture now checks each negative start's own `daemon-N.log` after exit,
+requiring a nonzero, non-signal exit and the named refusal message with its
+path on the same line. It prints the matched lines for acceptance evidence;
+a mismatch prints the case, exit status and log. Unprivileged regression tests
+cover unrelated errors, wrong paths, signals, empty logs and isolation between
+starts. The wrong-owner directory uses 0755 so the service can open it and reach
+the ownership check. These assertions strengthen future acceptance runs; they
+do not retroactively confirm the historical refusal reasons above. The
+privileged fixture was not run locally; observed Linux refusals remain for the
+existing cross-user acceptance job to establish.
