@@ -24,6 +24,18 @@ def require(condition, message):
         raise RuntimeError(message)
 
 
+def check_startup_refusal(case, returncode, output, message, path=None):
+    """Validate one exited start's log, without requiring fixture privileges."""
+    lines = output.splitlines()
+    matches = [line for line in lines if message in line and
+               (path is None or f"{path}: " in line)]
+    require(returncode > 0 and bool(matches),
+            f"startup case {case}: exit={returncode}; expected {message!r}"
+            f" at {str(path) if path is not None else 'configuration'}\n"
+            f"daemon log:\n{output if output.strip() else '<empty>'}")
+    return matches
+
+
 def main():
     require(sys.platform == "linux" and os.geteuid() == 0, "disposable Linux root required")
     require(os.environ.get("POST_RUN_DISPOSABLE_CROSS_USER_TESTS") == "1", "explicit opt-in required")
@@ -98,8 +110,9 @@ def main():
                           "expectedSuccess": success, "refusalStage": reason}), flush=True)
         return result.stdout
 
-    def start(mask="022", success=True):
-        log = open(runtime / f"daemon-{len(processes)}.log", "wb")
+    def start(mask="022", refusal=None):
+        log_path = runtime / f"daemon-{len(processes)}.log"
+        log = open(log_path, "wb")
         process = subprocess.Popen(identity(service, pwd.getpwuid(service).pw_gid, [admin]) +
                                    ["/bin/sh", "-c", 'umask "$1"; shift; exec "$@"', "sh", mask,
                                     str(binary), "daemon", "run"], env=environment(service), stdout=log, stderr=log)
@@ -107,16 +120,24 @@ def main():
         processes.append(process)
         for _ in range(200):
             if process.poll() is not None:
-                require(not success, "daemon startup failed; inspect isolated daemon log")
+                output = log_path.read_text(errors="replace")
+                require(refusal is not None,
+                        f"daemon startup failed: exit={process.returncode}; {log_path}\n{output}")
+                name, message, path = refusal
+                matches = check_startup_refusal(name, process.returncode, output, message, path)
+                print(json.dumps({"case": name, "exit": process.returncode, "log": str(log_path),
+                                  "expectedRefusal": message, "path": str(path) if path else None,
+                                  "observedRefusal": matches}), flush=True)
                 return
             if endpoint.exists() and stat.S_ISSOCK(endpoint.lstat().st_mode):
-                if success:
+                if refusal is None:
                     # Binding precedes NIO listen; wait for the real production CLI handshake.
                     result = run(service, pwd.getpwuid(service).pw_gid, [admin], ["api-key", "list"])
                     if result.returncode == 0:
                         return
             time.sleep(0.05)
-        require(False, "daemon startup did not reach expected state")
+        require(False, f"daemon startup did not reach expected state: {refusal}; {log_path}\n"
+                + log_path.read_text(errors="replace"))
 
     def stop():
         for process in processes:
@@ -137,35 +158,41 @@ def main():
             config(uid, pin=uid != service, group=case != "unset")
         if case == "negative":
             config(service, adminGroup=" ")
-            start(success=False)
+            start(refusal=("blank adminGroup", "is not a group on this system", None))
             config(service, adminGroup="post-no-such-group-96")
-            start(success=False)
+            start(refusal=("unknown adminGroup", "is not a group on this system", None))
             config(service)
             endpoint.parent.mkdir(parents=True)
             for path in [endpoint.parent.parent, endpoint.parent]:
                 os.chown(path, service, admin)
                 os.chmod(path, 0o750)
             endpoint.symlink_to("/dev/null")
-            start(success=False)
+            start(refusal=("symlink endpoint", "it is not a socket", endpoint))
             endpoint.unlink()
             endpoint.write_text("planted file")
-            start(success=False)
+            start(refusal=("regular file endpoint", "it is not a socket", endpoint))
             endpoint.unlink()
             planted = socket.socket(socket.AF_UNIX)
             planted.bind(str(endpoint))
             planted.close()
             os.chown(endpoint, outsider, pwd.getpwuid(outsider).pw_gid)
-            start(success=False)
+            start(refusal=("planted socket", f"owner UID {outsider} does not match expected daemon ownership ({service})", endpoint))
             endpoint.unlink()
-            for owner, gid, mode in [(outsider, admin, 0o750), (service, admin, 0o777),
-                                     (service, admin, 0o700), (service, admin + 1, 0o750)]:
+            # Allow the daemon to open the outsider-owned directory so this tests
+            # the ownership refusal, rather than an earlier openat permission error.
+            traversal = f"adminGroup {admin} cannot traverse this directory"
+            for name, owner, gid, mode, message in [
+                    ("wrong directory owner", outsider, admin, 0o755, f"it belongs to user {outsider},"),
+                    ("writable directory", service, admin, 0o777, "lets other users create files there"),
+                    ("0700 directory", service, admin, 0o700, traversal),
+                    ("wrong directory group", service, admin + 1, 0o750, traversal)]:
                 os.chown(endpoint.parent, owner, gid)
                 os.chmod(endpoint.parent, mode)
-                start(success=False)
+                start(refusal=(name, message, endpoint.parent))
             os.chown(endpoint.parent, service, admin)
             os.chmod(endpoint.parent, 0o750)
             os.chmod(runtime, 0o700)
-            start(success=False)
+            start(refusal=("inaccessible ancestor", traversal, runtime))
             os.chmod(runtime, 0o755)
             start()
             for invalid in ["", " ", "post-no-such-user-96", -1, 1.5, True, 4294967295]:
