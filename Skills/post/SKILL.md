@@ -39,6 +39,33 @@ Use the `post` CLI for email tasks and `post daemon` for the background daemon (
 - Omit `--body` to create a Mail-style reply draft with quoted original content ready for inline editing.
 - Use `--reply-all` only when you really want all original recipients copied.
 
+## Draft attachments
+
+**Breaking change — draft attachments:** file paths and globs passed to `--attach`
+(or MCP `createDraft.attachments`) refer to files on the **daemon host**. Run `post`
+on that host over its Unix socket as the daemon owner or root. This also applies
+to files used by inline Markdown `attachment:` links and images. TCP/Bonjour and
+HTTP/HTTPS refuse attachment paths, regardless of API or admin key; a trusted TLS
+proxy does not change this. Admin-group membership alone does not grant file access.
+Drafts without attachment paths keep working over remote transports. Move the files
+and the drafting command to the daemon host and configure its socket before retrying.
+Use absolute attachment paths readable by the daemon and visible in its sandbox.
+Relative paths/globs and an unexpanded `~` use the daemon's working directory/home.
+A root CLI does not override the daemon's filesystem access. For the sample Linux
+service, stage files under `/var/lib/post/attachments`, not `/home` or host `/tmp`;
+see the repository's `Documentation/Linux.md` for provisioning.
+
+For a service daemon, each client's own `~/.post.json` needs the daemon's
+`socketPath` and, for management, `socketOwner` (expected service user name or UID).
+Only `post credential`, `post api-key` and `post admin-key` enforce that pin and
+the management route/endpoint-owner checks. Mail commands including `post draft`
+and `post servers` do not; do not rely on it to protect their tokens or content.
+A reachable
+0750 service-owned directory and 0660 socket let an effective `adminGroup` member
+manage credentials without becoming the service user; supplementary membership
+alone is refused. On Linux use `sg postadmin -c 'post api-key list'`. Restart the
+daemon after socket/group changes. See the repository's `Documentation/Linux.md`.
+
 ## Fast Command Map
 
 ### Inspect accounts and folders

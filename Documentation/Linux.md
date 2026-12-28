@@ -63,22 +63,23 @@ those backups as private as the store itself.
 
 ## The daemon's socket
 
-The CLI talks to the daemon over a Unix-domain socket, mode `0600`: only the daemon's user and
-root can connect. The path, in this order: `socketPath` in `~/.post.json`; else
+The CLI talks to the daemon over a Unix-domain socket, mode `0600` by default (`0660`
+with `adminGroup`): the daemon's user and root, or the configured group, can connect.
+The path, in this order: `socketPath` in `~/.post.json`; else
 `$XDG_RUNTIME_DIR/post/postd.sock` when `XDG_RUNTIME_DIR` is set (in a login session,
 `/run/user/<uid>/post/postd.sock`); else `~/.post/postd.sock`. The daemon creates the socket's
-folder with mode `0700` if needed, and `post daemon status` shows the path. It refuses to start
+folder with mode `0700` (`0750` with `adminGroup`) if needed, and `post daemon status` shows the path. It refuses to start
 if that folder is writable by group or others (a sticky bit doesn't excuse it, so never `/tmp`)
 or belongs to another user than the daemon's or root.
 
 Only the daemon reads and writes the secret store. `post credential …` and `post api-key …`
 send their requests over the socket, and the daemon accepts them only there, only from its own
-user, root or the configured `adminGroup`; never over HTTP, whatever API key is sent. The CLI
-first checks that the socket belongs to the current user or root. See
+user, root or the configured `adminGroup`; never over HTTP, whatever API key is sent. Management commands
+check the socket route and owner, using `socketOwner` when a separate service user owns it. See
 [Managing API keys and credentials](Daemon.md#managing-api-keys-and-credentials) for the trust model.
 
-Daemon and CLI must work out the same path, so run them as the same user with the same
-`~/.post.json`. A daemon started from a login shell uses `$XDG_RUNTIME_DIR`; a CLI run from cron
+Daemon and CLI must work out the same path. Each user can configure their own
+`~/.post.json` with the same `socketPath` and, for management commands, the expected service `socketOwner`. A daemon started from a login shell uses `$XDG_RUNTIME_DIR`; a CLI run from cron
 or over a session without it falls back to `~/.post/postd.sock` and would not find it. If that
 happens, set `socketPath` in `~/.post.json` so both use one fixed path.
 
@@ -166,16 +167,78 @@ Group=postadmin
 RuntimeDirectoryMode=0750
 ```
 
-The daemon then creates the socket with mode `0660` and group `postadmin`. The kernel reports a
-caller's effective group only, so a member runs the CLI with that group as effective group
-(`sg postadmin -c 'post api-key list'`), with `socketPath` in their own `~/.post.json`. The CLI
-accepts only a socket that belongs to the current user or root, so with a daemon running as
-`post` a member's CLI refuses the socket; `sudo -u post -H post …` keeps working.
+Keep `User=post`, `StateDirectoryMode=0700` and the private secret store settings.
+The runtime directory must be owned by `post:postadmin`, mode `0750`, and every
+parent must allow traversal without untrusted write access. Do not put the socket
+inside the private `/var/lib/post` route. Existing directories are never repaired
+by Post: provision ownership and permissions before startup. systemd creates the
+runtime directory with the unit settings; new directories created by Post also get
+exact `0750`, and the socket gets `0660`, independent of umask.
+
+Each member's own `~/.post.json` needs:
+
+```json
+{ "socketPath": "/run/post/postd.sock", "socketOwner": "post" }
+```
+
+Use a resolvable service user name or UID for `socketOwner`. Without that pin a
+distinct user's management commands refuse the service-owned socket. Only
+`post credential`, `post api-key` and `post admin-key` enforce this pin and the
+management route/endpoint-owner checks. Mail commands such as `post draft` and
+`post servers` do not; they may send API tokens and mail content to the configured
+socket without these checks. The pin establishes management-client trust;
+daemon management still requires its owner, root or the configured
+effective GID. Supplementary-only membership is refused. After group membership
+is provisioned, start a new login session and use Linux `sg` to select the GID:
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl restart postd
+sg postadmin -c 'post api-key list'
+sg postadmin -c 'post credential list'
+```
+
+Restart after daemon socket/group or directory changes; reload is insufficient.
+Members need no sudo-as-service-user workaround. See [the full trust and path
+rules](Daemon.md#admingroup), including ACL and symlink refusal.
+
+### Draft attachments on Linux
+
+**Breaking change — draft attachments:** file paths and globs passed to `--attach`
+(or MCP `createDraft.attachments`) refer to files on the **daemon host**. Run `post`
+on that host over its Unix socket as the daemon owner or root. This also applies
+to files used by inline Markdown `attachment:` links and images. TCP/Bonjour and
+HTTP/HTTPS refuse attachment paths, regardless of API or admin key; a trusted TLS
+proxy does not change this. Admin-group membership alone does not grant file access.
+Drafts without attachment paths keep working over remote transports. Move the files
+and the drafting command to the daemon host and configure its socket before retrying.
+
+
+Use absolute attachment paths readable by the daemon's user and visible in its
+sandbox. Relative paths and globs resolve from the daemon's working directory;
+a `~` passed through to the daemon (for example, in a quoted argument) uses the
+daemon user's home. They do not use the CLI's current directory or home. Shell
+expansion can happen before Post receives an argument. Running the CLI as root
+does not change the daemon's file permissions or sandbox. The sample `postd.service` runs as `User=post` with `ProtectHome=yes` and
+`PrivateTmp=yes`: `/home` is hidden and the host's `/tmp` is not the daemon's
+private `/tmp`. Do not stage files in either location. Use, for example,
+`/var/lib/post/attachments`, inside the service's accessible state directory:
+
+```bash
+# Stage an attachment on the daemon host; substitute an existing source file.
+sudo install -d -o post -g post -m 0700 /var/lib/post/attachments
+sudo install -o post -g post -m 0600 /absolute/source/invoice.pdf /var/lib/post/attachments/invoice.pdf
+```
+
+Then use `--attach /var/lib/post/attachments/invoice.pdf` in a draft command as
+the daemon owner or root over the socket. File staging is separate from socket
+authorization: a root CLI cannot make a hidden or unreadable file visible to the
+service. Keep the staging directory private and remove files when no longer needed.
 
 ### Keeping the key in a systemd credential
 
 Optional, and easiest before any secret is stored. The store must be created with the
-same key the daemon gets, so the CLI has to receive the credential too:
+same key the daemon gets; only the daemon needs this credential:
 
 ```bash
 # A random key, encrypted for this machine (add --with-key=tpm2 to bind it to the TPM)

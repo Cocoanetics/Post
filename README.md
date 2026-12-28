@@ -132,6 +132,22 @@ you, like any other program you run. See [Managing API keys and credentials](Doc
 
 📖 **[Daemon Setup & Configuration →](Documentation/Daemon.md)** — configuration options, IMAP IDLE, Launch Agent setup, credential management
 
+**Breaking change — draft attachments:** file paths and globs passed to `--attach`
+(or MCP `createDraft.attachments`) refer to files on the **daemon host**. Run `post`
+on that host over its Unix socket as the daemon owner or root. This also applies
+to files used by inline Markdown `attachment:` links and images. TCP/Bonjour and
+HTTP/HTTPS refuse attachment paths, regardless of API or admin key; a trusted TLS
+proxy does not change this. Admin-group membership alone does not grant file access.
+Drafts without attachment paths keep working over remote transports. Move the files
+and the drafting command to the daemon host and configure its socket before retrying.
+Use absolute attachment paths readable by the daemon and visible in its sandbox.
+Relative paths/globs and an unexpanded `~` use the daemon's working directory/home.
+A root CLI does not override the daemon's filesystem access. See the
+[Linux staging example](Documentation/Linux.md#draft-attachments-on-linux).
+
+See [socket and service-group setup](Documentation/Daemon.md#admingroup) and
+[draft examples](Documentation/CLI.md#post-draft--create-a-draft).
+
 ## Dependencies
 
 | Package | Purpose |

@@ -91,6 +91,7 @@ Each key is a **server ID** — a short name you'll use with `--server` in the C
 |-------|------|---------|-------------|
 | `httpPort` | `Int` | — | Enable HTTP+SSE transport on this port (in addition to the socket and Bonjour) |
 | `socketPath` | `String` | see [Unix socket](#unix-socket-always-on) | Where the daemon's Unix socket lives; an absolute path or one starting with `~/` |
+| `socketOwner` | `String` or UID integer | — | Management-command trust pin (`post credential`, `post api-key`, `post admin-key` only): expected daemon endpoint owner, a resolvable user name or UID 0–4294967294; set in each client configuration for a separate service user (see [adminGroup](#admingroup)) |
 | `adminGroup` | `String` or `Int` | — | A group (name or ID) whose members may manage API keys and credentials over the socket; the socket is then created `0660` with this group (see [Managing API keys and credentials](#managing-api-keys-and-credentials)) |
 | `remoteAdmin` | `Bool` | `false` | Require a valid key for every HTTP request, and let an admin key manage the daemon over HTTPS through a proxy in `trustedProxies` (see [Remote admin](#remote-admin)) |
 | `trustedProxies` | `[String]` | `[]` | IP addresses or CIDR ranges of the TLS-terminating reverse proxies in front of `httpPort` (see [Remote admin](#remote-admin)) |
@@ -262,11 +263,10 @@ browser sign-in itself, and sends only the result.
   [remote admin](#remote-admin) with an admin key over HTTPS.
 - **Only for these callers.** Over the socket, the caller must be the daemon's own user, root,
   or, when `adminGroup` is set, a process whose effective group is that group.
-- **Socket checks.** The daemon refuses to start if the socket's folder is writable by group or
-  others (a sticky bit doesn't excuse it) or belongs to someone other than the daemon's user or
-  root, so nobody else can put a socket in its place. The default folders pass. Before sending
-  anything, the CLI checks that the socket file belongs to the current user or root, so a socket
-  planted by another user never receives a password.
+- **Socket checks.** The daemon validates the whole directory route and endpoint before
+  startup. The final directory must belong to root or the daemon owner and exclude group/world
+  write. Management commands validate the route and endpoint before sending requests; see the owner pin
+  and provisioning rules below.
 - **Audit log.** Every management call is logged, admitted or refused: who made it, from where,
   and what it did, never a password, token or key. With [`remoteAdmin`](#remote-admin), the HTTP
   port refuses a request without a valid key before it knows which tool was asked for. That is
@@ -291,18 +291,79 @@ container, or on another machine, and give it a scoped key.
 { "adminGroup": "postadmin", "socketPath": "/run/post/postd.sock" }
 ```
 
-With `adminGroup` (a group name or numeric ID) the socket is created with mode `0660` and that
-group, and callers whose effective group ID is that group may manage keys and credentials too.
-The kernel reports only the caller's effective (primary) group, not its supplementary groups: a
-user whose primary group is another one runs the CLI with the admin group as effective group,
-e.g. `sg postadmin -c 'post api-key list'`.
-The socket's folder must let the group reach the socket (e.g. `0750`, owned by the daemon's
-user and that group) and must not be writable by the group. The daemon refuses to start if the
-group does not exist.
+With `adminGroup` (a group name or numeric ID), new socket directories belong to the
+daemon's effective UID and configured GID with exact mode `0750`; the socket gets
+`0660` with that GID, independent of umask. Without a group, new directories are
+`0700` and the socket is `0600`. The daemon must be able to assign that group;
+unknown groups and ownership/mode failures stop startup with operation/path/errno.
+Existing directories are validated, never automatically repaired.
 
-The CLI checks that the socket belongs to the current user or root. A group member's CLI
-therefore refuses a socket owned by another, non-root daemon user; run the CLI as the daemon's
-user (`sudo -u post -H post …`) in that case.
+Every parent directory must be reachable by the group (group or other search
+permission), owned by root or the daemon user, and protected against untrusted
+mutation. A private `0700` service home blocks traversal: put the socket in a
+separate runtime directory, keeping the secret store private. The final directory
+must exclude group/world write even under a sticky parent. Arbitrary symlinks,
+unsafe endpoints and mutation-granting Darwin ACLs are refused; extended Linux
+POSIX/default ACLs are conservatively refused. ACL-only traversal is unsupported.
+
+Each member sets **their own** `~/.post.json`:
+
+```json
+{ "socketPath": "/run/post/postd.sock", "socketOwner": "post" }
+```
+
+`socketOwner` pins the expected endpoint UID **only for `post credential`,
+`post api-key` and `post admin-key`**. Mail commands, including `post draft` and
+`post servers`, do not enforce this pin or the management route/endpoint-owner
+checks; they may send API tokens and mail content to the configured socket.
+Do not rely on `socketOwner` to protect mail-command connections.
+
+For management commands, it accepts a resolvable user name,
+a digit string, or a UID integer from 0 through 4294967294; invalid values fail
+explicitly. With a pin the route may also belong to that service UID, and the
+endpoint must belong exactly to it. Without a pin, management commands trust only
+root or the caller's UID for the route and endpoint. The pin grants no daemon authorization
+and does not change the UID under which the daemon runs. Management loads
+`socketPath` and `socketOwner` from one verified configuration snapshot without
+opening mail accounts or the secret store; unsafe or malformed configuration fails.
+
+The kernel reports the caller's **effective GID** for management authorization.
+Supplementary-only membership is insufficient, even when filesystem permissions
+allow connection. On Linux, a member can use:
+
+```bash
+sg postadmin -c 'post api-key list'
+sg postadmin -c 'post credential list'
+```
+
+Members do not need to sudo as the service user. Restart the daemon after changing
+`socketPath`, `adminGroup`, or provisioning the directory route; reload is insufficient.
+See [the systemd group setup](Linux.md#letting-an-admin-group-manage-keys-and-credentials).
+This protects paths against untrusted writers, not against compromise of root,
+the caller, the pinned service user, privileged mounts or filesystems that do not
+enforce the checked permissions.
+
+### Draft attachment paths
+
+**Breaking change — draft attachments:** file paths and globs passed to `--attach`
+(or MCP `createDraft.attachments`) refer to files on the **daemon host**. Run `post`
+on that host over its Unix socket as the daemon owner or root. This also applies
+to files used by inline Markdown `attachment:` links and images. TCP/Bonjour and
+HTTP/HTTPS refuse attachment paths, regardless of API or admin key; a trusted TLS
+proxy does not change this. Admin-group membership alone does not grant file access.
+Drafts without attachment paths keep working over remote transports. Move the files
+and the drafting command to the daemon host and configure its socket before retrying.
+
+Use absolute attachment paths readable by the daemon's user and visible in its
+sandbox. Relative paths and globs resolve from the daemon's working directory;
+a `~` passed through to the daemon (for example, in a quoted argument) uses the
+daemon user's home. They do not use the CLI's current directory or home. Shell
+expansion can happen before Post receives an argument. Running the CLI as root
+does not change the daemon's file permissions or sandbox. For the sample Linux
+service, see [attachment staging](Linux.md#draft-attachments-on-linux).
+
+This restriction is separate from management authorization and remote admin.
+Normal mail scope and server restrictions still apply to socket drafts.
 
 ### Remote admin
 
@@ -344,7 +405,7 @@ The daemon exposes its MCP server through up to three transports. They all serve
 
 ### Unix socket (always on)
 
-The `post` CLI talks to the daemon over a Unix-domain socket on the same machine, on macOS and on Linux. The socket file has mode `0600`, so only the user the daemon runs as (and root) can connect, and the daemon learns each caller's user ID from the kernel. The CLI tries the socket first; on macOS it falls back to Bonjour (below) only when no socket answers.
+The `post` CLI talks to the daemon over a Unix-domain socket on the same machine, on macOS and on Linux. The socket file has mode `0600` by default, or `0660` with `adminGroup`, and the daemon learns each caller's user ID and effective GID from the kernel. The CLI tries the socket first; on macOS it falls back to Bonjour (below) only when no socket answers.
 
 The socket path, in this order:
 
@@ -352,7 +413,7 @@ The socket path, in this order:
 2. on Linux, `$XDG_RUNTIME_DIR/post/postd.sock` when `XDG_RUNTIME_DIR` is set (a login session's `/run/user/<uid>`);
 3. `~/.post/postd.sock`.
 
-The daemon and the CLI work the path out the same way, so they agree as long as they run as the same user with the same `~/.post.json` and environment. The daemon creates the socket's folder with mode `0700` if it does not exist, replaces a socket left behind by a crashed daemon, and removes the socket when it stops. `post daemon status` shows the path. A socket path may be at most 103 bytes long on macOS and 107 on Linux; the daemon refuses to start with a longer one and says so. A changed `socketPath` takes effect when the daemon restarts, not on `reload`.
+The daemon and the CLI work the path out the same way, so they agree as long as they run as the same user with the same `~/.post.json` and environment. The daemon creates the socket's folder with mode `0700` (`0750` with `adminGroup`) if it does not exist, replaces a socket left behind by a crashed daemon, and removes the socket when it stops. `post daemon status` shows the path. A socket path may be at most 103 bytes long on macOS and 107 on Linux; the daemon refuses to start with a longer one and says so. A changed `socketPath` takes effect when the daemon restarts, not on `reload`.
 
 API keys are checked on the socket as on every other transport. The daemon refuses a socket folder that other users could write to (see [Managing API keys and credentials](#managing-api-keys-and-credentials)); with `adminGroup` set, the socket is `0660` with that group.
 
