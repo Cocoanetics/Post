@@ -135,3 +135,114 @@ jobs:
 
       - name: Build (release)
         run: swift build -c release
+
+  cross-user-acceptance:
+    # Authorized for #96 only on a disposable GitHub-hosted runner/container.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    container:
+      image: swift:6.4.2-jammy
+      options: --user 0:0
+    defaults:
+      run:
+        shell: bash
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+      POST_RUN_DISPOSABLE_CROSS_USER_TESTS: "1"
+      POST_CROSS_USER_AUTHORIZATION_RECORD: https://github.com/Cocoanetics/Post/issues/96#issuecomment-8136191198
+      POST_CROSS_USER_ENVIRONMENT_ID: github-hosted/${{ github.run_id }}/${{ github.run_attempt }}/cross-user-acceptance
+      POST_CROSS_USER_SERVICE_UID: "20961"
+      POST_CROSS_USER_MEMBER_UID: "20962"
+      POST_CROSS_USER_OUTSIDER_UID: "20963"
+      POST_CROSS_USER_ADMIN_GID: "20960"
+      POST_CROSS_USER_SCRATCH: /tmp/post96-build
+      POST_CROSS_USER_CACHE: /tmp/post96-cache
+      POST_CROSS_USER_SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Prepare isolated container identities
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_ACTIONS" == true && "$RUNNER_ENVIRONMENT" == github-hosted ]]
+          [[ "$(uname -s)" == Linux && "$(id -u)" == 0 && -f /.dockerenv ]]
+          apt-get update -qq
+          apt-get install -y --no-install-recommends python3 util-linux passwd libzstd-dev liblzma-dev
+          fixture=$(mktemp -d /tmp/p96.XXXXXX)
+          chmod 0755 "$fixture"
+          groupadd --gid "$POST_CROSS_USER_ADMIN_GID" post96-admin
+          for role in service member outsider; do
+            case "$role" in
+              service) uid="$POST_CROSS_USER_SERVICE_UID" ;;
+              member) uid="$POST_CROSS_USER_MEMBER_UID" ;;
+              outsider) uid="$POST_CROSS_USER_OUTSIDER_UID" ;;
+            esac
+            groupadd --gid "$uid" "post96-$role"
+            useradd --uid "$uid" --gid "$uid" --home-dir "$fixture/$role" \
+              --create-home --shell /bin/sh "post96-$role"
+            chmod 0700 "$fixture/$role"
+          done
+          # NSS, rather than HOME alone, controls Foundation's home lookup.
+          # These changes affect only this job's disposable container.
+          install -d -m 0700 "$fixture/root"
+          python3 Scripts/prepare-cross-user-root-home.py "$fixture/root"
+          export HOME="$fixture/root"
+          echo "HOME=$HOME" >> "$GITHUB_ENV"
+          # Checkout configured Git trust in root's previous home. Re-establish
+          # only this workspace's trust in the isolated home used by this job.
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          echo "POST_CROSS_USER_FIXTURE_ROOT=$fixture" >> "$GITHUB_ENV"
+          install -d -m 0755 "$POST_CROSS_USER_SCRATCH" "$POST_CROSS_USER_CACHE"
+          command -v setpriv
+          swift --version
+          tested_sha=$(git rev-parse HEAD)
+          {
+            echo "Tested checkout SHA: $tested_sha"
+            echo "Source head SHA: $POST_CROSS_USER_SOURCE_SHA"
+          } | tee "$RUNNER_TEMP/cross-user-revision.txt"
+          python3 -m unittest discover -s Scripts/tests -p 'test_cross_user_*.py'
+
+      - name: Build post and PostCLITests in this job
+        run: |
+          set -euo pipefail
+          if [[ -f Scripts/ci-prechecks.sh ]]; then ./Scripts/ci-prechecks.sh; fi
+          swift build --build-tests --jobs 2 --scratch-path "$POST_CROSS_USER_SCRATCH" \
+            --cache-path "$POST_CROSS_USER_CACHE" --force-resolved-versions
+          bin=$(swift build --show-bin-path --scratch-path "$POST_CROSS_USER_SCRATCH" \
+            --cache-path "$POST_CROSS_USER_CACHE" --force-resolved-versions)
+          test -x "$bin/post"
+          echo "POST_CROSS_USER_POST=$bin/post" >> "$GITHUB_ENV"
+
+      - name: Run six real cross-user acceptance tests
+        run: |
+          set -euo pipefail
+          swift test --skip-build --no-parallel --jobs 2 \
+            --scratch-path "$POST_CROSS_USER_SCRATCH" --cache-path "$POST_CROSS_USER_CACHE" \
+            --force-resolved-versions --filter 'PostCLITests.PostDaemonCrossUserTests' 2>&1 | tee "$RUNNER_TEMP/cross-user.log"
+
+      - name: Require all six cases to pass without skips
+        if: ${{ always() }}
+        run: |
+          set -euo pipefail
+          {
+            echo '## Cross-user acceptance'
+            cat "$RUNNER_TEMP/cross-user-revision.txt"
+            echo "Job: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            python3 Scripts/check-cross-user-results.py "$RUNNER_TEMP/cross-user.log"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Retain acceptance evidence and isolated daemon logs
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2 (Node 24)
+        with:
+          name: cross-user-acceptance-${{ github.run_attempt }}
+          include-hidden-files: true
+          path: |
+            ${{ runner.temp }}/cross-user-revision.txt
+            ${{ runner.temp }}/cross-user.log
+            /tmp/p96.*/runtime-*/daemon-*.log
