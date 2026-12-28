@@ -282,6 +282,15 @@ post draft --server work \
   --attach code.png invoice.pdf
 ```
 
+**Breaking change — draft attachments:** file paths and globs passed to `--attach`
+(or MCP `createDraft.attachments`) refer to files on the **daemon host**. Run `post`
+on that host over its Unix socket as the daemon owner or root. This also applies
+to files used by inline Markdown `attachment:` links and images. TCP/Bonjour and
+HTTP/HTTPS refuse attachment paths, regardless of API or admin key; a trusted TLS
+proxy does not change this. Admin-group membership alone does not grant file access.
+Drafts without attachment paths keep working over remote transports. Move the files
+and the drafting command to the daemon host and configure its socket before retrying.
+
 Files passed with `--attach` are ordinary downloadable attachments by default.
 To place one inline at a specific point in a Markdown body, use its filename as
 an `attachment:` image target:

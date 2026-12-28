@@ -37,7 +37,7 @@ extension PostCLI {
         @Option(
             name: .long,
             parsing: .upToNextOption,
-            help: "File paths or glob patterns to attach (repeatable). In Markdown, use attachment:<filename> as a link or image target to place a file inline."
+            help: "Daemon-host file paths or glob patterns (repeatable); requires its Unix socket as the daemon owner or root. TCP/Bonjour and HTTP/HTTPS refuse paths regardless of key. In Markdown, use attachment:<filename> as a link or image target to place a file inline."
         )
         var attach: [String] = []
 

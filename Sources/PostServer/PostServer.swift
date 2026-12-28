@@ -1304,7 +1304,7 @@ public actor PostServer {
     /// - Parameter format: Body format: text (default), html, or markdown
     /// - Parameter cc: Optional comma-separated CC addresses (same syntax as `to`)
     /// - Parameter bcc: Optional comma-separated BCC addresses (same syntax as `to`)
-    /// - Parameter attachments: Optional comma-separated file paths to attach
+    /// - Parameter attachments: Optional comma-separated daemon-host file paths or globs, including inline Markdown files. Requires the Unix socket as daemon owner or root; TCP/Bonjour and HTTP/HTTPS refuse paths regardless of API/admin key. Admin-group membership alone is insufficient.
     /// - Parameter mailbox: Optional custom mailbox (defaults to server's Drafts folder)
     @MCPTool
     public func createDraft(

@@ -45,6 +45,19 @@ the archives unless `POST_ZIP_WAIT` is set. Any `POST_RELEASE_*` path left
 unset uses the copy on the release, or a placeholder sha256 if that dry run
 gives up waiting.
 
+## Prose release notes and pending migrations
+
+Prepare prose in the GitHub release notes through MissionControl before running
+its existing release recipe. For the next release, include the breaking-change
+and migration text in [the pending attachment handoff](../Documentation/Release-notes-next.md).
+Check the release preview and the recipe's `MC_RELEASE_NOTES_FILE` for that text;
+`release-clawhub.sh` uses that file as its changelog. Retain the handoff until the
+release containing the change is published.
+
+`release-notes.sh` only adds archive checksums to the existing GitHub body. It
+does not generate or ingest prose from this repository, so running it cannot
+substitute for including the migration note when preparing the release.
+
 ## The formula
 
 The tap's formula is generated: change

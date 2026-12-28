@@ -39,6 +39,24 @@ Use the `post` CLI for email tasks and `post daemon` for the background daemon (
 - Omit `--body` to create a Mail-style reply draft with quoted original content ready for inline editing.
 - Use `--reply-all` only when you really want all original recipients copied.
 
+## Draft attachments
+
+**Breaking change — draft attachments:** file paths and globs passed to `--attach`
+(or MCP `createDraft.attachments`) refer to files on the **daemon host**. Run `post`
+on that host over its Unix socket as the daemon owner or root. This also applies
+to files used by inline Markdown `attachment:` links and images. TCP/Bonjour and
+HTTP/HTTPS refuse attachment paths, regardless of API or admin key; a trusted TLS
+proxy does not change this. Admin-group membership alone does not grant file access.
+Drafts without attachment paths keep working over remote transports. Move the files
+and the drafting command to the daemon host and configure its socket before retrying.
+
+For a service daemon, each client's own `~/.post.json` needs the daemon's
+`socketPath` and `socketOwner` (expected service user name or UID). A reachable
+0750 service-owned directory and 0660 socket let an effective `adminGroup` member
+manage credentials without becoming the service user; supplementary membership
+alone is refused. On Linux use `sg postadmin -c 'post api-key list'`. Restart the
+daemon after socket/group changes. See the repository's `Documentation/Linux.md`.
+
 ## Fast Command Map
 
 ### Inspect accounts and folders
