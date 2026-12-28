@@ -64,7 +64,8 @@ those backups as private as the store itself.
 ## The daemon's socket
 
 The CLI talks to the daemon over a Unix-domain socket, mode `0600` by default (`0660`
-with `adminGroup`): the daemon's user and root, or the configured group, can connect. The path, in this order: `socketPath` in `~/.post.json`; else
+with `adminGroup`): the daemon's user and root, or the configured group, can connect.
+The path, in this order: `socketPath` in `~/.post.json`; else
 `$XDG_RUNTIME_DIR/post/postd.sock` when `XDG_RUNTIME_DIR` is set (in a login session,
 `/run/user/<uid>/post/postd.sock`); else `~/.post/postd.sock`. The daemon creates the socket's
 folder with mode `0700` (`0750` with `adminGroup`) if needed, and `post daemon status` shows the path. It refuses to start
@@ -212,7 +213,7 @@ and the drafting command to the daemon host and configure its socket before retr
 ### Keeping the key in a systemd credential
 
 Optional, and easiest before any secret is stored. The store must be created with the
-same key the daemon gets, so the CLI has to receive the credential too:
+same key the daemon gets; only the daemon needs this credential:
 
 ```bash
 # A random key, encrypted for this machine (add --with-key=tpm2 to bind it to the TPM)

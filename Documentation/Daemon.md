@@ -391,7 +391,7 @@ The daemon exposes its MCP server through up to three transports. They all serve
 
 ### Unix socket (always on)
 
-The `post` CLI talks to the daemon over a Unix-domain socket on the same machine, on macOS and on Linux. The socket file has mode `0600`, so only the user the daemon runs as (and root) can connect, and the daemon learns each caller's user ID from the kernel. The CLI tries the socket first; on macOS it falls back to Bonjour (below) only when no socket answers.
+The `post` CLI talks to the daemon over a Unix-domain socket on the same machine, on macOS and on Linux. The socket file has mode `0600` by default, or `0660` with `adminGroup`, and the daemon learns each caller's user ID and effective GID from the kernel. The CLI tries the socket first; on macOS it falls back to Bonjour (below) only when no socket answers.
 
 The socket path, in this order:
 
