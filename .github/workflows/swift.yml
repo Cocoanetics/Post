@@ -189,14 +189,13 @@ jobs:
           # NSS, rather than HOME alone, controls Foundation's home lookup.
           # These changes affect only this job's disposable container.
           install -d -m 0700 "$fixture/root"
-          usermod --home "$fixture/root" root
-          echo "HOME=$fixture/root" >> "$GITHUB_ENV"
+          python3 Scripts/prepare-cross-user-root-home.py "$fixture/root"
           echo "POST_CROSS_USER_FIXTURE_ROOT=$fixture" >> "$GITHUB_ENV"
           install -d -m 0755 "$POST_CROSS_USER_SCRATCH" "$POST_CROSS_USER_CACHE"
           command -v setpriv
           swift --version
           git rev-parse HEAD | tee "$RUNNER_TEMP/cross-user-revision.txt"
-          python3 -m unittest discover -s Scripts/tests -p 'test_cross_user_results.py'
+          python3 -m unittest discover -s Scripts/tests -p 'test_cross_user_*.py'
 
       - name: Build post and PostCLITests in this job
         run: |
